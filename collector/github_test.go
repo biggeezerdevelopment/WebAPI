@@ -528,6 +528,82 @@ func TestNoProgressFailsLoudly(t *testing.T) {
 	wantIDs(t, out)
 }
 
+// quotaFetcher wraps a fetcher with an hourly page quota. Once the quota is
+// spent it answers with a primary rate limit until the clock reaches the reset.
+type quotaFetcher struct {
+	inner PageFetcher
+	now   *time.Time
+	quota int
+	used  int
+	reset time.Time
+}
+
+func (q *quotaFetcher) FetchPage(ctx context.Context, pageURL string) (*api.Page, error) {
+	if !q.now.Before(q.reset) {
+		q.used, q.reset = 0, q.now.Add(time.Hour)
+	}
+	if q.used >= q.quota {
+		header := http.Header{}
+		header.Set("X-RateLimit-Remaining", "0")
+		header.Set("X-RateLimit-Reset", fmt.Sprint(q.reset.Unix()))
+		return &api.Page{StatusCode: http.StatusForbidden, Header: header}, nil
+	}
+	q.used++
+	return q.inner.FetchPage(ctx, pageURL)
+}
+
+// A second deeper than one quota restarts from page one after every reset.
+// The pages each restart spent must still add up to a no-progress failure.
+func TestQuotaBoundRestartsReachNoProgress(t *testing.T) {
+	a := newAuditServer(t)
+	out := &fakeOutput{}
+	c := build(t, a, t.TempDir(), map[string]*fakeOutput{"o": out})
+	ts := ms(-5000)
+	c.state["o"] = checkpoint{TimestampMS: ts}
+	now := testNow
+	c.now = func() time.Time { return now }
+	stuck := &stuckFetcher{ts: ts}
+	c.opts.Fetcher = &quotaFetcher{inner: stuck, now: &now, quota: 3000}
+
+	var err error
+	for polls := 1; ; polls++ {
+		if polls > 10 {
+			t.Fatalf("no no-progress error after %d polls, last err = %v", polls-1, err)
+		}
+		err = c.Poll(context.Background())
+		c.Wait()
+		if errors.Is(err, errNoProgress) {
+			break
+		}
+		if err == nil || !strings.Contains(err.Error(), "rate limited") {
+			t.Fatalf("poll %d: err = %v, want a rate limit", polls, err)
+		}
+		now = now.Add(time.Hour + time.Second)
+	}
+	if stuck.calls != maxPagesPastFloor {
+		t.Fatalf("fetched %d pages before failing, want %d", stuck.calls, maxPagesPastFloor)
+	}
+	if _, backing := c.retries["o"]; !backing {
+		t.Fatal("stalled output is not backing off")
+	}
+	wantIDs(t, out)
+}
+
+// A restart that does pass the floor clears the carried count, even when
+// earlier restarts came close to the limit.
+func TestPassingFloorClearsCarriedPages(t *testing.T) {
+	a := newAuditServer(t, testEvent{"a", ms(-1000)})
+	out := &fakeOutput{}
+	c := build(t, a, t.TempDir(), map[string]*fakeOutput{"o": out})
+	floor := c.state["o"].TimestampMS
+	c.floorPages[floor] = maxPagesPastFloor - 1
+	poll(t, c)
+	wantIDs(t, out, "a")
+	if _, ok := c.floorPages[floor]; ok {
+		t.Fatal("carried page count kept after the floor was passed")
+	}
+}
+
 func TestRetryAfterOnServerError(t *testing.T) {
 	unavailable := &api.Page{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": {"120"}}}
 	if wait, limited := rateLimitWait(unavailable, testNow); !limited || wait != 2*time.Minute {

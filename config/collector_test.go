@@ -165,6 +165,7 @@ func TestCollectorRejectsCursorOverridesAndEmptyRoutes(t *testing.T) {
 	}
 	mutations := map[string]func(*Config){
 		"after":        func(c *Config) { c.WebAPI[0].Params = map[string]string{"after": "x"} },
+		"page":         func(c *Config) { c.WebAPI[0].Params = map[string]string{"page": "5"} },
 		"desc":         func(c *Config) { c.WebAPI[0].Params = map[string]string{"order": "desc"} },
 		"created":      func(c *Config) { c.WebAPI[0].Params = map[string]string{"phrase": "created:>2020-01-01"} },
 		"per_page 0":   func(c *Config) { c.WebAPI[0].Params = map[string]string{"per_page": "0"} },

@@ -216,10 +216,12 @@ func (w *WebAPI) validateCollector(stateDir string) error {
 	return rules.params(w)
 }
 
-// validateGitHubAuditParams leaves the created: qualifier and ascending order
+// validateGitHubAuditParams leaves the created: qualifier, ascending order and
+// paging to the collector. A configured page would start a fetch partway into
+// its floor and let the checkpoint move past the events it skipped.
 // to the collector.
 func validateGitHubAuditParams(w *WebAPI) error {
-	for _, name := range []string{"after", "before"} {
+	for _, name := range []string{"after", "before", "page"} {
 		if _, ok := w.Params[name]; ok {
 			return fmt.Errorf("collector manages the %q parameter", name)
 		}

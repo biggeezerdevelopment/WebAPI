@@ -28,6 +28,9 @@ const (
 	maxPagesPerWindow = 100
 	// maxPagesPastFloor ends a fetch that still has not passed its floor. The
 	// poll then fails loudly instead of refetching a delivered prefix forever.
+	// Pages spent by fetches of the same floor that failed first, such as on
+	// an exhausted rate limit, count toward it, so a floor too deep for one
+	// rate-limit window still ends here instead of restarting every reset.
 	maxPagesPastFloor = 10000
 	// maxRateLimitRetries is the number of waits for one page within a poll.
 	maxRateLimitRetries = 3
@@ -104,6 +107,9 @@ type Collector struct {
 	now       func() time.Time
 	sleep     func(context.Context, time.Duration) error
 	notBefore time.Time // used only by the polling goroutine
+	// floorPages counts pages spent by failed fetches that did not pass their
+	// floor, keyed by that floor. Used only by the polling goroutine.
+	floorPages map[int64]int
 
 	mu      sync.Mutex // guards state, busy and retries, and serializes saves
 	state   map[string]checkpoint
@@ -166,6 +172,8 @@ func newCollectorWithSource(opts Options, src Source, now func() time.Time) (*Co
 		state:     state,
 		busy:      make(map[string]bool),
 		retries:   make(map[string]outputRetry),
+
+		floorPages: make(map[int64]int),
 	}, nil
 }
 
@@ -444,7 +452,7 @@ func (c *Collector) advance(name string, ev event) error {
 // and a truncated window always holds an event newer than floor. Without that,
 // a second with more events than the cap would be refetched forever. Events
 // before floor are dropped while paging because no output served here needs them.
-func (c *Collector) fetchWindow(ctx context.Context, floor int64) ([]event, bool, error) {
+func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ bool, err error) {
 	endpoint, err := url.Parse(c.opts.Source.Endpoint)
 	if err != nil {
 		return nil, false, errors.New("invalid endpoint")
@@ -463,11 +471,23 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) ([]event, bool
 	complete := false
 	passedFloor := false
 	pagesPastFloor := 0
+	// carried is what earlier failed fetches of this floor spent. A fetch that
+	// fails again before passing the floor adds its own pages; any other
+	// outcome, including errNoProgress, starts the count again.
+	carried, spent := c.floorPages[floor], 0
+	defer func() {
+		if err != nil && !passedFloor && !errors.Is(err, errNoProgress) && ctx.Err() == nil {
+			c.floorPages[floor] = carried + spent
+		} else {
+			delete(c.floorPages, floor)
+		}
+	}()
 	for pages := 1; ; pages++ {
 		page, err := c.fetchPage(ctx, current.String())
 		if err != nil {
 			return nil, false, err
 		}
+		spent = pages
 		parsed, next, err := c.src.ParsePage(current, page)
 		if err != nil {
 			return nil, false, err
@@ -496,8 +516,8 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) ([]event, bool
 		if pagesPastFloor >= maxPagesPerWindow {
 			break
 		}
-		if pages >= maxPagesPastFloor {
-			return nil, false, fmt.Errorf("%w: %d pages did not pass the checkpoint, increase the page size (per_page or limit)", errNoProgress, pages)
+		if !passedFloor && carried+pages >= maxPagesPastFloor {
+			return nil, false, fmt.Errorf("%w: %d pages did not pass the checkpoint, increase the page size (per_page or limit)", errNoProgress, carried+pages)
 		}
 		if seen[next.String()] {
 			return nil, false, errors.New("pagination loop detected")
