@@ -295,9 +295,11 @@ func build(cfg *config.Config, readOnly bool) (a *agent, err error) {
 	return a, nil
 }
 
-// start launches the heartbeat and every source. Each goroutine is added to
-// wg and returns once ctx is canceled.
+// start launches the spool workers, the heartbeat and every source. Each
+// source and heartbeat goroutine is added to wg and returns once ctx is
+// canceled; the router's Close stops the spool workers.
 func (a *agent) start(ctx context.Context, wg *sync.WaitGroup) {
+	a.router.Start()
 	if a.heartbeat != nil {
 		ticker := time.NewTicker(time.Duration(a.cfg.Heartbeat.IntervalSeconds()) * time.Second)
 		wg.Add(1)

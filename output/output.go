@@ -232,8 +232,14 @@ type Router struct {
 	// config order.
 	spools     map[string]*spooler
 	spoolList  []*spooler
+	spoolCtx   context.Context
 	stopSpools context.CancelFunc
 	spoolWG    sync.WaitGroup
+
+	// lifeMu guards started and closed, so Start after Close starts nothing.
+	lifeMu  sync.Mutex
+	started bool
+	closed  bool
 
 	obsMu sync.Mutex
 	// observers holds each plain source's observer by source key; dupKeys
@@ -261,7 +267,7 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 }
 
 // NewRouterWithOptions is NewRouter with options. It opens the spool of every
-// spooled output and starts its worker; Close stops them.
+// spooled output; Start starts their workers and Close stops them.
 func NewRouterWithOptions(cfg *config.Config, opts RouterOptions) (*Router, error) {
 	if opts.newOutput == nil {
 		opts.newOutput = newConfiguredOutput
@@ -277,6 +283,7 @@ func NewRouterWithOptions(cfg *config.Config, opts RouterOptions) (*Router, erro
 		cfg:        cfg,
 		outputs:    make(map[string]Output),
 		spools:     make(map[string]*spooler),
+		spoolCtx:   ctx,
 		stopSpools: cancel,
 		observers:  make(map[string]DeliveryObserver),
 		dupKeys:    make(map[string]bool),
@@ -293,7 +300,7 @@ func NewRouterWithOptions(cfg *config.Config, opts RouterOptions) (*Router, erro
 		timeout := time.Duration(cfg.APILogRemote.TimeoutSeconds()) * time.Second
 		r.outputs[config.APILogRemoteOutputName] = wrap(&logRemoteOutput{client: client}, timeout)
 		r.confirmedLogRemote = wrap(&logRemoteOutput{client: client.WithoutRedirects()}, timeout)
-		if err := r.addSpool(ctx, opts, config.APILogRemoteOutputName, cfg.APILogRemote.Spool); err != nil {
+		if err := r.addSpool(opts, config.APILogRemoteOutputName, cfg.APILogRemote.Spool); err != nil {
 			_ = r.Close()
 			return nil, fmt.Errorf("apilogremote: %w", err)
 		}
@@ -306,7 +313,7 @@ func NewRouterWithOptions(cfg *config.Config, opts RouterOptions) (*Router, erro
 		out, err := opts.newOutput(entry)
 		if err == nil {
 			r.outputs[entry.Name] = wrap(out, time.Duration(entry.Timeout)*time.Second)
-			err = r.addSpool(ctx, opts, entry.Name, entry.Spool)
+			err = r.addSpool(opts, entry.Name, entry.Spool)
 		}
 		if err != nil {
 			_ = r.Close()
@@ -316,9 +323,9 @@ func NewRouterWithOptions(cfg *config.Config, opts RouterOptions) (*Router, erro
 	return r, nil
 }
 
-// addSpool opens the named output's spool and starts its worker, unless the
-// spool is off or the router is read-only.
-func (r *Router) addSpool(ctx context.Context, opts RouterOptions, name string, cfg *config.Spool) error {
+// addSpool opens the named output's spool, unless the spool is off or the
+// router is read-only. Its worker waits for Start.
+func (r *Router) addSpool(opts RouterOptions, name string, cfg *config.Spool) error {
 	if opts.ReadOnly || !cfg.IsEnabled() {
 		return nil
 	}
@@ -333,15 +340,26 @@ func (r *Router) addSpool(ctx context.Context, opts RouterOptions, name string, 
 	s := &spooler{name: name, sp: sp, out: r.outputs[name], router: r, minWait: opts.spoolMinWait, maxWait: opts.spoolMaxWait}
 	r.spools[name] = s
 	r.spoolList = append(r.spoolList, s)
-	r.spoolWG.Add(1)
-	// Workers start before ObservedDispatcher registers observers, so backlog
-	// sent in that window is credited to no source and its failures reach only
-	// sources already registered. That affects heartbeat attribution, never delivery.
-	go func() {
-		defer r.spoolWG.Done()
-		s.run(ctx)
-	}()
 	return nil
+}
+
+// Start starts the spool workers. Call it once every source has its
+// ObservedDispatcher, so backlog left by an earlier run is credited to the
+// source that wrote it. Later calls, and calls after Close, do nothing.
+func (r *Router) Start() {
+	r.lifeMu.Lock()
+	defer r.lifeMu.Unlock()
+	if r.started || r.closed {
+		return
+	}
+	r.started = true
+	for _, s := range r.spoolList {
+		r.spoolWG.Add(1)
+		go func() {
+			defer r.spoolWG.Done()
+			s.run(r.spoolCtx)
+		}()
+	}
 }
 
 // originOf returns source's index in the config, or -1 when source is not one
@@ -468,6 +486,9 @@ func (r *Router) outputsNamed(label string, names []string) ([]NamedOutput, erro
 // is canceled and its record stays on disk), closes the spools and then the
 // outputs.
 func (r *Router) Close() error {
+	r.lifeMu.Lock()
+	r.closed = true
+	r.lifeMu.Unlock()
 	for _, d := range r.dispatchers {
 		d.Close()
 	}

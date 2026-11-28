@@ -73,9 +73,17 @@ func spooledOutputConfig(name string) config.LogOutput {
 	return config.LogOutput{Name: name, Enabled: true, Type: config.OutputTypeWebhook, Timeout: 1, Spool: &config.Spool{Enabled: true}}
 }
 
-// testRouter builds a router whose outputs are the given fakes, with fast
-// retries and spool backoff.
+// testRouter builds a started router whose outputs are the given fakes, with
+// fast retries and spool backoff.
 func testRouter(t *testing.T, cfg *config.Config, readOnly bool, outs map[string]Output) *Router {
+	t.Helper()
+	r := unstartedTestRouter(t, cfg, readOnly, outs)
+	r.Start()
+	return r
+}
+
+// unstartedTestRouter is testRouter without Start, so no spool worker runs.
+func unstartedTestRouter(t *testing.T, cfg *config.Config, readOnly bool, outs map[string]Output) *Router {
 	t.Helper()
 	r, err := NewRouterWithOptions(cfg, RouterOptions{
 		ReadOnly:     readOnly,
@@ -355,17 +363,18 @@ func TestSpoolCreditsSourceAfterReorder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r2, cfg2 := spoolSourcesRouter(t, dir, s, b, a) // reordered; a is now index 1
+	// Reordered; a is now index 1.
+	cfg2 := &config.Config{StateDir: dir, LogOutputs: []config.LogOutput{spooledOutputConfig("hook")}, WebAPI: []config.WebAPI{b, a}}
+	r2 := unstartedTestRouter(t, cfg2, false, map[string]Output{"hook": funcOutput{send: s.send}})
 	defer r2.Close()
 	obsB, obsA := newRecordingObserver(), newRecordingObserver()
-	// Register a first: a retry landing between the two registrations would
-	// otherwise be fanned out to b as an unkeyed failure.
-	if _, err := r2.ObservedDispatcher(&cfg2.WebAPI[1], obsA); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := r2.ObservedDispatcher(&cfg2.WebAPI[0], obsB); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r2.ObservedDispatcher(&cfg2.WebAPI[1], obsA); err != nil {
+		t.Fatal(err)
+	}
+	r2.Start()
 	waitFor(t, "a failure credited to a", func() bool { _, f := obsA.counts("hook"); return f >= 1 })
 	s.setDown(false)
 	waitFor(t, "a delivery credited to a", func() bool { n, _ := obsA.counts("hook"); return n == 1 })
@@ -466,4 +475,52 @@ func TestDuplicateSourcesWithoutSpoolRecordNoDuplicateKey(t *testing.T) {
 	if len(r.dupKeys) != 0 {
 		t.Fatalf("dupKeys = %v, want none without a spooled output", r.dupKeys)
 	}
+}
+
+func TestSpoolWorkersWaitForStart(t *testing.T) {
+	dir := t.TempDir()
+	src := config.WebAPI{Enabled: true, Name: "a", Endpoint: "https://a.example/x", Method: "get"}
+	// Backlog left by an earlier run.
+	sp, err := spool.Open(config.SpoolDir(dir, "hook"), spool.Options{Name: "hook", MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := json.Marshal(spoolItem{SourceKey: sourceKey(&src), Record: numbered(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Append(item); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &sink{}
+	cfg := &config.Config{StateDir: dir, LogOutputs: []config.LogOutput{spooledOutputConfig("hook")}, WebAPI: []config.WebAPI{src}}
+	r := unstartedTestRouter(t, cfg, false, map[string]Output{"hook": funcOutput{send: s.send}})
+	defer r.Close()
+	time.Sleep(50 * time.Millisecond)
+	if n, _ := s.state(); n != 0 {
+		t.Fatalf("%d sends before Start", n)
+	}
+	obs := newRecordingObserver()
+	if _, err := r.ObservedDispatcher(&cfg.WebAPI[0], obs); err != nil {
+		t.Fatal(err)
+	}
+	r.Start()
+	r.Start() // a second call starts nothing more
+	waitFor(t, "the backlog credited to a", func() bool { n, _ := obs.counts("hook"); return n == 1 })
+	if _, got := s.state(); !slices.Equal(got, numberedData(0, 1)) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRouterCloseWithoutStart(t *testing.T) {
+	cfg := &config.Config{StateDir: t.TempDir(), LogOutputs: []config.LogOutput{spooledOutputConfig("hook")}}
+	r := unstartedTestRouter(t, cfg, false, map[string]Output{"hook": okOutput})
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.Start() // after Close, starts nothing
 }

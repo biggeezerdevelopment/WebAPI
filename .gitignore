@@ -2,3 +2,6 @@
 .env
 .env.*
 *.env
+
+# Local code-graph index
+.gps_codegraph/
