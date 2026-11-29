@@ -12,9 +12,13 @@ import (
 	"webapi/config"
 )
 
+// removeAll is os.RemoveAll, replaceable so tests can fail a removal.
+var removeAll = os.RemoveAll
+
 // purgeSpools removes each spool directory under state_dir that no enabled
 // spooled output in cfg uses, such as one left by a renamed output, and
-// reports each removal to stdout. Run it only while the agent is stopped or
+// reports each removal to stdout. A directory that cannot be removed does not
+// stop the others; every such failure is returned after the summary. Run it only while the agent is stopped or
 // after it was restarted with cfg: an agent still running an older config may
 // be using a directory cfg no longer names.
 func purgeSpools(cfg *config.Config, stdout io.Writer) error {
@@ -30,6 +34,7 @@ func purgeSpools(cfg *config.Config, stdout io.Writer) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("reading %s: %w", filepath.Clean(root), err)
 	}
+	var failed error
 	removed, total := 0, int64(0)
 	for _, e := range entries {
 		dir := filepath.Clean(filepath.Join(root, e.Name()))
@@ -37,22 +42,25 @@ func purgeSpools(cfg *config.Config, stdout io.Writer) error {
 			continue
 		}
 		size := dirSize(dir)
-		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("removing %s: %w", dir, err)
+		if err := removeAll(dir); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("removing %s: %w", dir, err))
+			continue
 		}
 		fmt.Fprintf(stdout, "removed %s (%d bytes)\n", dir, size)
 		removed++
 		total += size
 	}
-	switch removed {
-	case 0:
+	switch {
+	case removed == 0 && failed == nil:
 		fmt.Fprintln(stdout, "no stale spool directories")
-	case 1:
+	case removed == 0:
+		fmt.Fprintln(stdout, "removed 0 stale spool directories")
+	case removed == 1:
 		fmt.Fprintf(stdout, "removed 1 stale spool directory, %d bytes\n", total)
 	default:
 		fmt.Fprintf(stdout, "removed %d stale spool directories, %d bytes\n", removed, total)
 	}
-	return nil
+	return failed
 }
 
 // dirSize is the total size of the regular files under dir.
