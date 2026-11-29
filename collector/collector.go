@@ -107,15 +107,16 @@ type Collector struct {
 	now       func() time.Time
 	sleep     func(context.Context, time.Duration) error
 	notBefore time.Time // used only by the polling goroutine
-	// floorPages counts pages spent by failed fetches that did not pass their
-	// floor, keyed by that floor. Used only by the polling goroutine.
-	floorPages map[int64]int
 
-	mu      sync.Mutex // guards state, busy and retries, and serializes saves
-	state   map[string]checkpoint
-	busy    map[string]bool
-	retries map[string]outputRetry
-	wg      sync.WaitGroup
+	mu sync.Mutex // guards state, floorPages, busy and retries, and serializes saves
+	// floorPages counts pages spent by failed fetches that did not pass their
+	// floor, keyed by that floor. It is saved with the checkpoints so that a
+	// restart does not reset it. Only the polling goroutine changes it.
+	floorPages map[int64]int
+	state      map[string]checkpoint
+	busy       map[string]bool
+	retries    map[string]outputRetry
+	wg         sync.WaitGroup
 }
 
 // New loads the source's state and gives every routed output without a
@@ -137,7 +138,7 @@ func newCollector(opts Options, now func() time.Time) (*Collector, error) {
 func newCollectorWithSource(opts Options, src Source, now func() time.Time) (*Collector, error) {
 	path := statePath(opts.StateDir, opts.Source.Name)
 	current := now()
-	state, err := loadState(path, opts.Source.Name, current)
+	state, floorPages, err := loadState(path, opts.Source.Name, current)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +152,7 @@ func newCollectorWithSource(opts Options, src Source, now func() time.Time) (*Co
 		}
 	}
 	if added && !opts.ReadOnly {
-		if err := saveState(path, opts.Source.Name, state); err != nil {
+		if err := saveState(path, opts.Source.Name, state, floorPages); err != nil {
 			return nil, err
 		}
 	}
@@ -173,7 +174,7 @@ func newCollectorWithSource(opts Options, src Source, now func() time.Time) (*Co
 		busy:      make(map[string]bool),
 		retries:   make(map[string]outputRetry),
 
-		floorPages: make(map[int64]int),
+		floorPages: floorPages,
 	}, nil
 }
 
@@ -444,7 +445,26 @@ func (c *Collector) advance(name string, ev event) error {
 		cp.IDs = append(append([]string(nil), cp.IDs...), ev.id)
 	}
 	c.state[name] = cp
-	return saveState(c.statePath, c.opts.Source.Name, c.state)
+	return saveState(c.statePath, c.opts.Source.Name, c.state, c.floorPages)
+}
+
+// setFloorPages records the pages carried for floor, where zero clears it,
+// and saves the state when that changed. A failed save is only logged: the
+// in-memory count still works until the process restarts.
+func (c *Collector) setFloorPages(floor int64, was, pages int) {
+	if pages == was {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pages > 0 {
+		c.floorPages[floor] = pages
+	} else {
+		delete(c.floorPages, floor)
+	}
+	if err := saveState(c.statePath, c.opts.Source.Name, c.state, c.floorPages); err != nil {
+		log.Printf("Error saving carried page count for collector %q: %v", c.opts.Source.Name, err)
+	}
 }
 
 // fetchWindow reads pages from floor and returns events sorted by timestamp
@@ -474,13 +494,15 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 	// carried is what earlier failed fetches of this floor spent. A fetch that
 	// fails again before passing the floor adds its own pages; any other
 	// outcome, including errNoProgress, starts the count again.
+	c.mu.Lock()
 	carried, spent := c.floorPages[floor], 0
+	c.mu.Unlock()
 	defer func() {
+		carry := 0
 		if err != nil && !passedFloor && !errors.Is(err, errNoProgress) && ctx.Err() == nil {
-			c.floorPages[floor] = carried + spent
-		} else {
-			delete(c.floorPages, floor)
+			carry = carried + spent
 		}
+		c.setFloorPages(floor, carried, carry)
 	}()
 	for pages := 1; ; pages++ {
 		page, err := c.fetchPage(ctx, current.String())

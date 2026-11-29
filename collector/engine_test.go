@@ -152,7 +152,7 @@ func TestEngineWithFakeSource(t *testing.T) {
 		t.Fatalf("delivered %s", got)
 	}
 
-	state, err := loadState(statePath(dir, cfg.Name), cfg.Name, testNow)
+	state, _, err := loadState(statePath(dir, cfg.Name), cfg.Name, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}

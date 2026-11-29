@@ -589,6 +589,67 @@ func TestQuotaBoundRestartsReachNoProgress(t *testing.T) {
 	wantIDs(t, out)
 }
 
+// The carried page count survives a process restart, so an agent restarted
+// between rate-limit resets still reaches the no-progress failure.
+func TestCarriedPagesSurviveRestart(t *testing.T) {
+	a := newAuditServer(t)
+	dir := t.TempDir()
+	ts := ms(-5000)
+	if err := saveState(statePath(dir, "github-audit"), "github-audit", map[string]checkpoint{"o": {TimestampMS: ts}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := testNow
+	stuck := &stuckFetcher{ts: ts}
+	quota := &quotaFetcher{inner: stuck, now: &now, quota: 3000}
+
+	var err error
+	for polls := 1; ; polls++ {
+		if polls > 10 {
+			t.Fatalf("no no-progress error after %d polls, last err = %v", polls-1, err)
+		}
+		// A fresh Collector each poll stands in for a process restart.
+		c := build(t, a, dir, map[string]*fakeOutput{"o": {}})
+		c.now = func() time.Time { return now }
+		c.opts.Fetcher = quota
+		err = c.Poll(context.Background())
+		c.Wait()
+		if errors.Is(err, errNoProgress) {
+			break
+		}
+		if err == nil || !strings.Contains(err.Error(), "rate limited") {
+			t.Fatalf("poll %d: err = %v, want a rate limit", polls, err)
+		}
+		now = now.Add(time.Hour + time.Second)
+	}
+	if stuck.calls != maxPagesPastFloor {
+		t.Fatalf("fetched %d pages before failing, want %d", stuck.calls, maxPagesPastFloor)
+	}
+	_, carried, err := loadState(statePath(dir, "github-audit"), "github-audit", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(carried) != 0 {
+		t.Fatalf("carried pages kept after the no-progress failure: %v", carried)
+	}
+}
+
+// Saved carried pages for a floor that no output is checkpointed at any more
+// are dropped, so the state file cannot grow with old floors.
+func TestSavedCarriedPagesKeepOnlyCurrentFloors(t *testing.T) {
+	path := statePath(t.TempDir(), "s")
+	state := map[string]checkpoint{"o": {TimestampMS: 5}}
+	if err := saveState(path, "s", state, map[int64]int{5: 7, 3: 9}); err != nil {
+		t.Fatal(err)
+	}
+	_, carried, err := loadState(path, "s", testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(carried, map[int64]int{5: 7}) {
+		t.Fatalf("carried = %v, want only floor 5", carried)
+	}
+}
+
 // A restart that does pass the floor clears the carried count, even when
 // earlier restarts came close to the limit.
 func TestPassingFloorClearsCarriedPages(t *testing.T) {
@@ -715,10 +776,10 @@ func TestStateSaveIsAtomicAndLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
 	path := statePath(dir, "s")
 	want := map[string]checkpoint{"o": {TimestampMS: 5, IDs: []string{"a"}}}
-	if err := saveState(path, "s", want); err != nil {
+	if err := saveState(path, "s", want, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveState(path, "s", want); err != nil {
+	if err := saveState(path, "s", want, nil); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -728,7 +789,7 @@ func TestStateSaveIsAtomicAndLeavesNoTempFile(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("directory holds %d entries", len(entries))
 	}
-	got, err := loadState(path, "s", testNow)
+	got, _, err := loadState(path, "s", testNow)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
@@ -738,15 +799,15 @@ func TestFailedSaveKeepsPreviousState(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	want := map[string]checkpoint{"o": {TimestampMS: 5, IDs: []string{"a"}}}
-	if err := saveState(path, "s", want); err != nil {
+	if err := saveState(path, "s", want, nil); err != nil {
 		t.Fatal(err)
 	}
 	// A directory in the temp file's place cannot exist, so fail the rename by
 	// pointing at a missing parent instead.
-	if err := saveState(filepath.Join(dir, "missing", "state.json"), "s", want); err == nil {
+	if err := saveState(filepath.Join(dir, "missing", "state.json"), "s", want, nil); err == nil {
 		t.Fatal("expected an error")
 	}
-	if got, err := loadState(path, "s", testNow); err != nil || !reflect.DeepEqual(got, want) {
+	if got, _, err := loadState(path, "s", testNow); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
 }
@@ -765,6 +826,8 @@ func TestCorruptStateIsAStartupError(t *testing.T) {
 		"negative":     `{"version":1,"source":"github-audit","outputs":{"o":{"timestamp_ms":-1,"ids":[]}}}`,
 		"future":       fmt.Sprintf(`{"version":1,"source":"github-audit","outputs":{"o":{"timestamp_ms":%d,"ids":[]}}}`, future),
 		"empty id":     `{"version":1,"source":"github-audit","outputs":{"o":{"timestamp_ms":1,"ids":[""]}}}`,
+		"zero pages":   `{"version":1,"source":"github-audit","outputs":{"o":{"timestamp_ms":1,"ids":[]}},"floor_pages":{"1":0}}`,
+		"bad floor":    `{"version":1,"source":"github-audit","outputs":{"o":{"timestamp_ms":1,"ids":[]}},"floor_pages":{"x":3}}`,
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -56,7 +56,7 @@ func TestRunStopsOnCancelAndKeepsLastSavedCheckpoint(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 
-	state, err := loadState(statePath(dir, cfg.Name), cfg.Name, testNow)
+	state, _, err := loadState(statePath(dir, cfg.Name), cfg.Name, testNow)
 	if err != nil {
 		t.Fatalf("state after shutdown: %v", err)
 	}
