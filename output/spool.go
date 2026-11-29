@@ -93,8 +93,16 @@ func (s *spooler) append(origin int, key string, rec Record) error {
 // successful send or a permanent error; any other failure is retried with
 // backoff, so outages delay records but never drop them. A send canceled by
 // shutdown stays on disk for the next start.
+//
+// A record's failure is reported once, on its first failed send, rather than
+// on every retry: a long outage is one failed delivery per record, not one per
+// attempt. The heartbeat still shows the outage, because the last error stays
+// newer than the last delivery until a send succeeds.
 func (s *spooler) run(ctx context.Context) {
 	var wait time.Duration
+	// reported is whether the record at the head has had its failure reported.
+	// The head changes only when a record is acked, which clears it.
+	reported := false
 	for {
 		payload, err := s.sp.Peek(ctx)
 		if err != nil {
@@ -112,6 +120,7 @@ func (s *spooler) run(ctx context.Context) {
 		if err := json.Unmarshal(payload, &item); err != nil {
 			log.Printf("Spool for output %q: skipping an unreadable record", s.name)
 			s.ack()
+			reported = false
 			continue
 		}
 		err = s.out.Send(ctx, item.Record)
@@ -121,17 +130,20 @@ func (s *spooler) run(ctx context.Context) {
 		obs := s.router.observer(item.SourceKey)
 		if err == nil {
 			s.ack()
-			wait = 0
+			wait, reported = 0, false
 			if obs != nil {
 				obs.Delivered(s.name)
 			}
 			continue
 		}
 		log.Printf("Error delivering spooled record from source %q to output %q: %v", item.Record.Source, s.name, err)
-		s.reportFailure(obs, err)
+		if !reported {
+			s.reportFailure(obs, err)
+			reported = true
+		}
 		if isPermanent(err) {
 			s.ack()
-			wait = 0
+			wait, reported = 0, false
 			continue
 		}
 		wait = s.nextWait(wait)

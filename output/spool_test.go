@@ -524,3 +524,36 @@ func TestRouterCloseWithoutStart(t *testing.T) {
 	}
 	r.Start() // after Close, starts nothing
 }
+
+// A record retried through an outage counts as one failed delivery, however
+// many attempts the outage costs. The next record that fails counts again.
+func TestSpoolCountsOneFailurePerRecord(t *testing.T) {
+	s := &sink{down: true}
+	cfg := &config.Config{
+		StateDir:   t.TempDir(),
+		LogOutputs: []config.LogOutput{spooledOutputConfig("hook")},
+		WebAPI:     []config.WebAPI{{Enabled: true, Name: "a"}},
+	}
+	r := testRouter(t, cfg, false, map[string]Output{"hook": funcOutput{send: s.send}})
+	defer r.Close()
+	obs := newRecordingObserver()
+	d, _ := r.ObservedDispatcher(&cfg.WebAPI[0], obs)
+
+	d.Deliver(context.Background(), numbered(0))
+	// Each spooled send makes maxRetries+1 attempts, so this spans three sends.
+	perSend := maxRetries + 1
+	waitFor(t, "several sends", func() bool { n, _ := s.state(); return n >= 3*perSend })
+	if _, failed := obs.counts("hook"); failed != 1 {
+		t.Fatalf("failures = %d after retrying one record, want 1", failed)
+	}
+	s.setDown(false)
+	waitFor(t, "delivery", func() bool { delivered, _ := obs.counts("hook"); return delivered == 1 })
+
+	s.setDown(true)
+	attempts, _ := s.state()
+	d.Deliver(context.Background(), numbered(1))
+	waitFor(t, "retries of the second record", func() bool { n, _ := s.state(); return n >= attempts+3*perSend })
+	if _, failed := obs.counts("hook"); failed != 2 {
+		t.Fatalf("failures = %d after a second failing record, want 2", failed)
+	}
+}
