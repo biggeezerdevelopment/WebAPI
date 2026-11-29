@@ -633,6 +633,49 @@ func TestCarriedPagesSurviveRestart(t *testing.T) {
 	}
 }
 
+// cancelingFetcher cancels the poll after a number of pages, as a shutdown
+// during a long fetch would.
+type cancelingFetcher struct {
+	inner  PageFetcher
+	after  int
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (f *cancelingFetcher) FetchPage(ctx context.Context, pageURL string) (*api.Page, error) {
+	f.calls++
+	if f.calls > f.after {
+		f.cancel()
+		return nil, ctx.Err()
+	}
+	return f.inner.FetchPage(ctx, pageURL)
+}
+
+// A shutdown in the middle of a fetch leaves the saved count as it was, so a
+// stop and start between rate-limit resets does not reset it.
+func TestShutdownDuringFetchKeepsCarriedPages(t *testing.T) {
+	a := newAuditServer(t)
+	dir := t.TempDir()
+	ts := ms(-5000)
+	path := statePath(dir, "github-audit")
+	if err := saveState(path, "github-audit", map[string]checkpoint{"o": {TimestampMS: ts}}, map[int64]int{ts: 4000}); err != nil {
+		t.Fatal(err)
+	}
+	c := build(t, a, dir, map[string]*fakeOutput{"o": {}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.opts.Fetcher = &cancelingFetcher{inner: &stuckFetcher{ts: ts}, after: 50, cancel: cancel}
+	_ = c.Poll(ctx)
+	c.Wait()
+	_, carried, err := loadState(path, "github-audit", testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if carried[ts] != 4000 {
+		t.Fatalf("carried = %v after shutdown, want %d kept", carried, 4000)
+	}
+}
+
 // Saved carried pages for a floor that no output is checkpointed at any more
 // are dropped, so the state file cannot grow with old floors.
 func TestSavedCarriedPagesKeepOnlyCurrentFloors(t *testing.T) {

@@ -492,14 +492,18 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 	passedFloor := false
 	pagesPastFloor := 0
 	// carried is what earlier failed fetches of this floor spent. A fetch that
-	// fails again before passing the floor adds its own pages; any other
-	// outcome, including errNoProgress, starts the count again.
+	// fails again before passing the floor adds its own pages, and one ended by
+	// shutdown leaves the count as it was; any other outcome, including
+	// errNoProgress, starts the count again.
 	c.mu.Lock()
 	carried, spent := c.floorPages[floor], 0
 	c.mu.Unlock()
 	defer func() {
 		carry := 0
-		if err != nil && !passedFloor && !errors.Is(err, errNoProgress) && ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil:
+			carry = carried
+		case err != nil && !passedFloor && !errors.Is(err, errNoProgress):
 			carry = carried + spent
 		}
 		c.setFloorPages(floor, carried, carry)
