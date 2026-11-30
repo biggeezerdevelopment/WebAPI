@@ -167,6 +167,33 @@ apilogremote:
 #        settle_minutes: 30       # Optional, 10-1440, default 30
 #      outputs: ["siem-webhook"]
 
+# Microsoft Entra directory audits through Microsoft Graph, added under webapi.
+# auth_type "oauth2" uses the client-credentials grant and works on plain
+# sources only. Set exactly one credential: client_secret, client_secret_env, or
+# client_cert_file with client_key_file. Do not set api_key or api_password.
+# Tokens stay in memory and refresh at the later of 2 minutes before expiry and
+# half their lifetime. A 401 drops the token; the next request fetches a new
+# one. -check-config loads the credential but fetches no token.
+#    - enabled: true
+#      name: "entra-directory-audits"
+#      subject: "EntraDirectoryAudits"
+#      endpoint: "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits"
+#      method: "get"
+#      auth_type: "oauth2"
+#      sleeptime: 300
+#      timeout: 30
+#      oauth2:
+#        token_url: "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token"
+#        client_id: "00000000-0000-0000-0000-000000000000"
+#        scopes: ["https://graph.microsoft.com/.default"]
+#        client_secret_env: "ENTRA_CLIENT_SECRET"
+#        # Or a certificate, not both. The client certificate must be the first
+#        # CERTIFICATE block in its file. The key is unencrypted RSA (PKCS#1 or
+#        # PKCS#8), at least 2048 bits:
+#        #client_cert_file: "/etc/webapi/entra.crt"
+#        #client_key_file: "/etc/webapi/entra.key"
+#      outputs: ["siem-webhook"]
+
 webapi:
     -
       enabled: False

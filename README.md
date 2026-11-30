@@ -342,6 +342,33 @@ webapi:
     api_password_env: "JIRA_API_TOKEN"
   ```
 
+- `auth_type: oauth2` gets a bearer token with the OAuth2 client-credentials grant, set by an `oauth2` block. `github_audit` and the other collector types still require their own auth type, so `oauth2` works only on plain sources:
+
+  ```yaml
+  - enabled: true
+    name: "entra-directory-audits"
+    endpoint: "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits"
+    method: "get"
+    auth_type: "oauth2"
+    oauth2:
+      token_url: "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token"
+      client_id: "00000000-0000-0000-0000-000000000000"
+      scopes: ["https://graph.microsoft.com/.default"]
+      client_secret_env: "ENTRA_CLIENT_SECRET"
+      # Or a certificate instead of a secret:
+      # client_cert_file: "/etc/webapi/entra.crt"
+      # client_key_file: "/etc/webapi/entra.key"
+  ```
+
+  - `token_url` must be an absolute `https` URL. `client_id` is required. `scopes` needs at least one entry, with no blank entries or spaces; they are sent joined by spaces.
+  - Set exactly one credential: `client_secret` or `client_secret_env`, or both `client_cert_file` and `client_key_file`. `oauth2` cannot be combined with `api_key`, `api_key_env`, `api_username`, `api_password` or `api_password_env`, and an `oauth2` block needs `auth_type: oauth2`.
+  - A certificate login signs a short-lived RS256 assertion. The client's own certificate must be the first `CERTIFICATE` block in `client_cert_file`. The key must be unencrypted RSA (PKCS#1 or PKCS#8), at least 2048 bits, and match the certificate.
+  - The token request uses the source's TLS settings and `timeout` and does not follow redirects. The reply needs an `access_token` and a `token_type` of `Bearer`.
+  - Tokens are cached in memory. A token is refreshed at the later of 2 minutes before it expires and half its lifetime. A missing or non-numeric `expires_in`, or one below 60, counts as 60 seconds; values are capped at 24 hours.
+  - Concurrent callers share one token request. A caller waiting on another's request stops when its own request is cancelled. If the request fails, the waiting callers get the same error with no back-to-back retries, and a later poll requests a new token.
+  - If the token request fails, no API request is sent. If the API answers `401`, the token that was sent is dropped (only if it is still the cached one) and the next request fetches a new one. The refused request is not retried immediately.
+  - `-check-config` validates the block and reads the secret or loads the certificate and key, but makes no token request.
+  - A failed token request is reported as `oauth2 token request failed: status <code>[: <error>][: <error_description>]`. Control characters are removed first, then any echoed secret or assertion is replaced with `[redacted]`, and each field is cut to 200 characters. No error contains the secret, assertion, token, raw response body, file contents or URL.
 - Each collector type sets the auth it needs. `github_audit` requires `method: get`, `auth_type: apikey`, a usable `state_dir`, and at least one output. Its endpoint must have no query string. It manages `after`, `before`, `page`, and the `created:` qualifier, so they cannot be configured. Other `phrase` filters are kept.
 - Each output has its own checkpoint: the newest delivered timestamp and the event IDs delivered at that timestamp. An output's batch stops at its first failed record and resumes from its checkpoint on a later poll, so one output being down does not block another or lose its backlog while GitHub retains the events.
 - Caught-up outputs are fetched first. An output that keeps failing is retried with a doubling delay of up to one hour, so its backlog fetches do not use up the GitHub rate limit. The delay resets when the output makes progress or the agent restarts.
@@ -505,7 +532,8 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 - Authentication:
   - API Key
   - Basic Authentication
-- Secrets from the environment: `api_key_env`, `api_password_env`, header `value_env`
+  - OAuth2 client credentials (`auth_type: oauth2`), with a client secret or an RSA certificate
+- Secrets from the environment: `api_key_env`, `api_password_env`, `oauth2.client_secret_env`, header `value_env`
 - Customizable headers, query parameters and request body
 - TLS 1.2+ with verification by default, custom CA (`ca_file`), mutual TLS and `server_name`, for sources and outputs
 - Configurable request intervals and timeouts
@@ -523,6 +551,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ├── config/             # Configuration loading and validation
 ├── heartbeat/          # Periodic heartbeat sender
 ├── internal/testcerts/ # Throwaway certificates for tests
+├── oauth2/             # OAuth2 client-credentials token source
 ├── output/             # Named log outputs, routing, and delivery
 ├── status/             # Per-source poll and delivery status for the heartbeat
 ├── tlsconfig/          # Shared client TLS configuration builder
