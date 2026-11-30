@@ -106,7 +106,8 @@ func (w *WebAPI) validateOAuth2() error {
 		w.APIKey != "" || w.APIKeyEnv != "" || w.APIUsername != "" || w.APIPassword != "" || w.APIPasswordEnv != "" {
 		return errors.New("auth_type oauth2 cannot be combined with api_key, api_key_env, api_username, api_password or api_password_env")
 	}
-	if u, err := url.Parse(o.TokenURL); err != nil || u.Scheme != "https" || u.Hostname() == "" {
+	if u, err := url.Parse(o.TokenURL); err != nil || u.Scheme != "https" || u.Hostname() == "" ||
+		u.User != nil || u.Fragment != "" || strings.Contains(o.TokenURL, "#") {
 		return errors.New("oauth2.token_url must be an absolute https URL")
 	}
 	if strings.TrimSpace(o.ClientID) == "" {
@@ -132,7 +133,7 @@ func (w *WebAPI) validateOAuth2() error {
 	if err != nil {
 		return err
 	}
-	if cfg.Certificate == nil && cfg.ClientSecret == "" {
+	if cfg.Certificate == nil && strings.TrimSpace(cfg.ClientSecret) == "" {
 		return errors.New("oauth2.client_secret must not be empty")
 	}
 	return nil

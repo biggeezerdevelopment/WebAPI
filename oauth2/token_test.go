@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -491,5 +492,27 @@ func TestNewSourceAcceptsNilClient(t *testing.T) {
 	s := NewSource(Config{TokenURL: "https://example.invalid/token", ClientSecret: "x"}, nil)
 	if s == nil || s.client == nil {
 		t.Fatal("NewSource(nil client) returned no client")
+	}
+}
+
+func TestTokenErrorsRedactFormEncodedCredentials(t *testing.T) {
+	const secret = "s3+cr/t=va lue"
+	ts := newTokenServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		// The raw request body carries the form-encoded secret; echo it.
+		body, _ := io.ReadAll(r.Body)
+		desc := string(body)
+		out, _ := json.Marshal(map[string]string{"error": "invalid_client", "error_description": desc})
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write(out)
+	})
+	cfg := Config{TokenURL: ts.URL + "/token", ClientID: "client-1", Scopes: []string{"s"}, ClientSecret: secret}
+	_, err := NewSource(cfg, ts.Client()).Token(context.Background())
+	if err == nil {
+		t.Fatal("Token succeeded")
+	}
+	for _, leak := range []string{"s3%2B", "cr%2Ft", "%3Dva", "s3+cr", "va lue", "va+lue"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Fatalf("err %q contains %q", err, leak)
+		}
 	}
 }

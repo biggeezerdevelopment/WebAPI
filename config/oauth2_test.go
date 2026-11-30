@@ -67,6 +67,13 @@ func TestOAuth2Validation(t *testing.T) {
 		{"secret and env", with(oauthSecret, oauthSecretEnv), "oauth2.client_secret and oauth2.client_secret_env cannot both be set"},
 		{"env unset", with(`      client_secret_env: "TEST_ENTRA_SECRET_UNSET"`), `environment variable "TEST_ENTRA_SECRET_UNSET"`},
 		{"empty inline secret", with(`      client_secret: ""`), "oauth2.client_secret must not be empty"},
+		{"blank inline secret", with(`      client_secret: "   "`), "oauth2.client_secret must not be empty"},
+		{"token url with userinfo", lines(oauthAuthLine, oauthBlockLine, `      token_url: "https://leak-user:leak-pass@login.example/token"`, oauthClientID, oauthScopes, oauthSecret),
+			"oauth2.token_url must be an absolute https URL"},
+		{"token url with fragment", lines(oauthAuthLine, oauthBlockLine, `      token_url: "https://login.example/token#leak-frag"`, oauthClientID, oauthScopes, oauthSecret),
+			"oauth2.token_url must be an absolute https URL"},
+		{"token url with empty fragment", lines(oauthAuthLine, oauthBlockLine, `      token_url: "https://login.example/token#"`, oauthClientID, oauthScopes, oauthSecret),
+			"oauth2.token_url must be an absolute https URL"},
 		{"secret and certificate", with(oauthSecret, certLines(pair.CertFile, pair.KeyFile)),
 			"oauth2: set either a client secret or a client certificate, not both"},
 		{"certificate without key", with(`      client_cert_file: "` + filepath.ToSlash(pair.CertFile) + `"`),
@@ -81,7 +88,7 @@ func TestOAuth2Validation(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
-			for _, secret := range []string{"inline-secret", "env-secret"} {
+			for _, secret := range []string{"inline-secret", "env-secret", "leak-user", "leak-pass", "leak-frag", "login.example"} {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatalf("err %q contains a secret", err)
 				}

@@ -282,6 +282,10 @@ func cleanText(s string, sent []string) string {
 	for _, v := range sent {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "[redacted]")
+			// A server may echo the form-encoded value instead.
+			if enc := url.QueryEscape(v); enc != v {
+				s = strings.ReplaceAll(s, enc, "[redacted]")
+			}
 		}
 	}
 	s = strings.TrimSpace(s)
