@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"webapi/config"
+	"webapi/oauth2"
 	"webapi/tlsconfig"
 )
 
@@ -24,6 +25,8 @@ type Client struct {
 	config     *config.WebAPI
 	apiKey     string
 	password   string
+	// tokens fetches bearer tokens for auth_type oauth2; nil otherwise.
+	tokens *oauth2.Source
 }
 
 // NewClient builds a client for a source. Its TLS settings come from the
@@ -53,13 +56,22 @@ func NewClient(apiConfig *config.WebAPI) (*Client, error) {
 	apiKey, _ := apiConfig.ResolveAPIKey()
 	password, _ := apiConfig.ResolveAPIPassword()
 
-	return &Client{
+	c := &Client{
 		httpClient: client,
 		pageClient: pageClient,
 		config:     apiConfig,
 		apiKey:     apiKey,
 		password:   password,
-	}, nil
+	}
+	if apiConfig.AuthType == config.AuthTypeOAuth2 {
+		oc, err := apiConfig.OAuth2Config()
+		if err != nil {
+			return nil, err
+		}
+		// Same TLS settings and timeout as the source; NewSource refuses redirects.
+		c.tokens = oauth2.NewSource(oc, &http.Client{Transport: tr, Timeout: client.Timeout})
+	}
+	return c, nil
 }
 
 // SendRequest performs one poll. It stops when ctx is canceled.
@@ -99,7 +111,10 @@ func (c *Client) SendRequest(ctx context.Context) ([]byte, error) {
 		req.URL.RawQuery = q.Encode()
 	}
 
-	c.authorize(req)
+	token, err := c.authorize(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -109,6 +124,7 @@ func (c *Client) SendRequest(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("error sending request: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
+	c.dropRefused(resp.StatusCode, token)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
@@ -117,13 +133,37 @@ func (c *Client) SendRequest(ctx context.Context) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// authorize adds the configured credentials to req.
-func (c *Client) authorize(req *http.Request) {
-	if c.config.AuthType == "apikey" && c.apiKey != "" {
-		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+// authorize adds the configured credentials to req. For oauth2 it returns
+// the bearer token it sent, so a 401 can drop that token.
+func (c *Client) authorize(ctx context.Context, req *http.Request) (string, error) {
+	switch c.config.AuthType {
+	case config.AuthTypeAPIKey:
+		if c.apiKey != "" {
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+		}
+	case config.AuthTypeBasic:
+		if c.config.APIUsername != "" && c.password != "" {
+			req.SetBasicAuth(c.config.APIUsername, c.password)
+		}
+	case config.AuthTypeOAuth2:
+		if c.tokens == nil {
+			return "", nil
+		}
+		token, err := c.tokens.Token(ctx)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return token, nil
 	}
-	if c.config.AuthType == "basic" && c.config.APIUsername != "" && c.password != "" {
-		req.SetBasicAuth(c.config.APIUsername, c.password)
+	return "", nil
+}
+
+// dropRefused forgets an oauth2 token the API answered with 401, so the next
+// request fetches a new one. The request itself is not retried.
+func (c *Client) dropRefused(status int, token string) {
+	if status == http.StatusUnauthorized && c.tokens != nil {
+		c.tokens.Invalidate(token)
 	}
 }
 
@@ -146,7 +186,10 @@ func (c *Client) FetchPage(ctx context.Context, pageURL string) (*Page, error) {
 	for _, header := range c.config.Headers {
 		req.Header.Set(header.Key, header.Value)
 	}
-	c.authorize(req)
+	token, err := c.authorize(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 
 	resp, err := c.pageClient.Do(req)
 	if err != nil {
@@ -160,6 +203,7 @@ func (c *Client) FetchPage(ctx context.Context, pageURL string) (*Page, error) {
 		return nil, errors.New("page request failed")
 	}
 	defer resp.Body.Close()
+	c.dropRefused(resp.StatusCode, token)
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
 	if err != nil {
