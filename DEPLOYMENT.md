@@ -30,6 +30,7 @@ STRIPE_ACTIVITY_LOGS_KEY
 GITHUB_AUDIT_TOKEN
 ATLASSIAN_ORG_API_KEY
 JIRA_API_TOKEN
+ENTRA_CLIENT_SECRET
 SIEM_WEBHOOK_AUTH
 ```
 
@@ -117,6 +118,7 @@ STRIPE_ACTIVITY_LOGS_KEY=rk_live_...
 GITHUB_AUDIT_TOKEN=ghp_...
 ATLASSIAN_ORG_API_KEY=ATCTT...
 JIRA_API_TOKEN=...
+ENTRA_CLIENT_SECRET=...
 SIEM_WEBHOOK_AUTH=Bearer ...
 ```
 
@@ -276,6 +278,7 @@ state_dir: 'C:\ProgramData\WebAPI\state'
      "GITHUB_AUDIT_TOKEN=$(Read-Secret 'GITHUB_AUDIT_TOKEN')" `
      "ATLASSIAN_ORG_API_KEY=$(Read-Secret 'ATLASSIAN_ORG_API_KEY')" `
      "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
+     "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
      "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
    ```
 
@@ -323,6 +326,7 @@ nssm set webapi AppEnvironmentExtra `
   "GITHUB_AUDIT_TOKEN=$(Read-Secret 'GITHUB_AUDIT_TOKEN')" `
   "ATLASSIAN_ORG_API_KEY=$(Read-Secret 'ATLASSIAN_ORG_API_KEY')" `
   "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
+  "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
   "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
 nssm restart webapi
 ```
@@ -395,6 +399,7 @@ headers:
 | Stripe Activity Logs | Restricted key with only **Activity logs: Read** |
 | Atlassian organization audit | Organization admin API key scoped to `read:events:admin` |
 | Jira audit records | API token for an account with the **Administer Jira** global permission |
+| Microsoft Entra audits and sign-ins | App registration with only the `AuditLog.Read.All` application permission |
 | Webhook output | A credential that can only write to the ingest endpoint |
 
 ### Manage the Key Lifecycle

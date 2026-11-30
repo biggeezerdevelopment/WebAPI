@@ -6,7 +6,7 @@ A Go-based agent that polls web APIs and audit logs and forwards each result to 
 
 This project implements a configurable agent that can:
 - Poll multiple web APIs at once, each on its own `sleeptime`
-- Collect audit logs from GitHub, Atlassian organizations, Jira Cloud and Stripe, with checkpointed, at-least-once delivery
+- Collect audit logs from GitHub, Atlassian organizations, Jira Cloud, Stripe and Microsoft Entra, with checkpointed, at-least-once delivery
 - Route each source to named webhook or syslog outputs, or to `apilogremote`
 - Read credentials from environment variables instead of the config file
 - Send a periodic heartbeat so a SIEM can tell the agent is alive
@@ -158,7 +158,7 @@ logoutputs:
 - `tls` and `tcp` reuse one connection with octet-counted framing (RFC 5425) and reconnect after a failure. A record that was resent after a failed write can arrive twice.
 - `udp` sends one datagram per message. A message over 65,000 bytes is dropped with an error rather than truncated, and operating system limits on datagram size may be lower.
 
-**Delivery.** A source delivers to its outputs concurrently, so a slow or failed output does not block another. Each record is sent as one request or message and retried up to 3 times with exponential backoff within the output's `timeout` (`api_timeout` for `apilogremote`). A redirect that is not followed (301, 302, 303, 307 or 308) fails after one attempt, because every retry would fail the same way. Failures are logged with the source and output names. Unless the output has a spool, records are not queued on disk. A record is dropped for such an output when its retries are exhausted or, for a source with several outputs, when that output's bounded in-memory queue is full. Each drop is logged. For a spooled output, a plain source's records are written to disk and sent in order, at least once, so they are not dropped for exhausted retries or a full queue. A crash, or a shutdown during a send, means that record is sent again after the next start. After a failure the worker backs off from 1 s, doubling up to 5 min, and never drops a record because a send failed. The spool's size and age limits, and corruption, can still drop records (see Spool). A permanent error, such as an oversized UDP syslog message or a refused redirect, is logged and the record is skipped. A disk error while appending is logged and counted as a delivery failure. The optional heartbeat (see Heartbeat) reports these outcomes. Collector sources (`github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`) use the stronger delivery described below.
+**Delivery.** A source delivers to its outputs concurrently, so a slow or failed output does not block another. Each record is sent as one request or message and retried up to 3 times with exponential backoff within the output's `timeout` (`api_timeout` for `apilogremote`). A redirect that is not followed (301, 302, 303, 307 or 308) fails after one attempt, because every retry would fail the same way. Failures are logged with the source and output names. Unless the output has a spool, records are not queued on disk. A record is dropped for such an output when its retries are exhausted or, for a source with several outputs, when that output's bounded in-memory queue is full. Each drop is logged. For a spooled output, a plain source's records are written to disk and sent in order, at least once, so they are not dropped for exhausted retries or a full queue. A crash, or a shutdown during a send, means that record is sent again after the next start. After a failure the worker backs off from 1 s, doubling up to 5 min, and never drops a record because a send failed. The spool's size and age limits, and corruption, can still drop records (see Spool). A permanent error, such as an oversized UDP syslog message or a refused redirect, is logged and the record is skipped. A disk error while appending is logged and counted as a delivery failure. The optional heartbeat (see Heartbeat) reports these outcomes. Collector sources (`github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`) use the stronger delivery described below.
 
 **Spool.** Any `logoutputs` entry, and `apilogremote`, can have a `spool` block that queues records on disk until the output accepts them. Only plain sources are spooled. Collectors (which have their own checkpoints) and heartbeats bypass the spool.
 
@@ -342,7 +342,7 @@ webapi:
     api_password_env: "JIRA_API_TOKEN"
   ```
 
-- `auth_type: oauth2` gets a bearer token with the OAuth2 client-credentials grant, set by an `oauth2` block. `github_audit` and the other collector types still require their own auth type, so `oauth2` works only on plain sources:
+- `auth_type: oauth2` gets a bearer token with the OAuth2 client-credentials grant, set by an `oauth2` block. It works on plain sources, and the `entra_directory_audit` and `entra_sign_in` collectors require it. Every other collector type requires its own auth type and rejects `oauth2`:
 
   ```yaml
   - enabled: true
@@ -358,9 +358,12 @@ webapi:
       # Or a certificate instead of a secret:
       # client_cert_file: "/etc/webapi/entra.crt"
       # client_key_file: "/etc/webapi/entra.key"
+    collector:
+      type: "entra_directory_audit"
+    outputs: ["siem-webhook"]
   ```
 
-  - This example is a plain source: it re-delivers the first Graph page on every poll and does not follow `@odata.nextLink`. Paging and deduplication come with the planned Entra collector.
+  - The example leaves out keys every source needs, such as `sleeptime`. See **Microsoft Entra Collectors** for a full one. Without the `collector` block it would be a plain source, which re-delivers the first Graph page on every poll.
   - `token_url` must be an absolute `https` URL. `client_id` is required. `scopes` needs at least one entry, with no blank entries or spaces; they are sent joined by spaces.
   - Set exactly one credential: `client_secret` or `client_secret_env`, or both `client_cert_file` and `client_key_file`. `oauth2` cannot be combined with `api_key`, `api_key_env`, `api_username`, `api_password` or `api_password_env`, and an `oauth2` block needs `auth_type: oauth2`.
   - A certificate login signs a short-lived RS256 assertion. The client's own certificate must be the first `CERTIFICATE` block in `client_cert_file`. The key must be unencrypted RSA (PKCS#1 or PKCS#8), at least 2048 bits, and match the certificate.
@@ -477,11 +480,55 @@ webapi:
 - A filter value Stripe does not recognize makes every poll fail with status 400. Test new filters with a single request first.
 - The API has no time filter, so each poll walks the list from the oldest retained record. Stripe keeps records for 6 months. A poll costs about `ceil(N / limit) + 1` requests for `N` matching records. Use `sleeptime: 300` or more, and on a large account narrow the walk with `action_groups`.
 - The list is in record-ID order, and `created` can step back by about a second between records. Each record's checkpoint time is therefore the highest `created` seen so far in the walk. The record is still delivered unchanged. A late record listed after everything already delivered is still delivered.
-- Records created within the last `settle_minutes` are held back until a later poll. Stripe says records take at least 10 minutes to appear and gives no upper bound. The hold-back reduces, but does not remove, the risk of missing a record that Stripe inserts behind an output's checkpoint. `settle_minutes` is accepted only by this collector type.
+- Records created within the last `settle_minutes` are held back until a later poll. Stripe says records take at least 10 minutes to appear and gives no upper bound. The hold-back reduces, but does not remove, the risk of missing a record that Stripe inserts behind an output's checkpoint. `settle_minutes` is accepted only by this type and the Entra types.
 - Changing the filters changes the running maximum, so records can be re-sent.
 - A record with no `id`, or a missing or invalid RFC 3339 `created`, fails the poll.
 - `next_page_url` is a path relative to the API host. The collector resolves it against the current page. Links to another host are refused. A walk ends on a page shorter than `limit`, because Stripe returns `next_page_url` even on the last page.
 - Records contain personal data, including email addresses, IP addresses, locations and user agents. Route them only to outputs that are approved for that data.
+
+### Microsoft Entra Collectors
+
+`entra_directory_audit` and `entra_sign_in` poll Microsoft Entra directory audits and sign-ins through Microsoft Graph v1.0 and send each record, unchanged, to the routed outputs. They use the same engine as `github_audit`. **Neither type has been tested against a live tenant yet**: both are built from Microsoft's documentation. Try them on a test output first.
+
+| Type | Endpoint path | Time field |
+|---|---|---|
+| `entra_directory_audit` | `/v1.0/auditLogs/directoryAudits` | `activityDateTime` |
+| `entra_sign_in` | `/v1.0/auditLogs/signIns` | `createdDateTime` |
+
+```yaml
+webapi:
+  - enabled: true
+    name: "entra-directory-audits"
+    subject: "EntraDirectoryAudits"
+    endpoint: "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits"
+    method: "get"
+    auth_type: "oauth2"
+    oauth2:
+      token_url: "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token"
+      client_id: "00000000-0000-0000-0000-000000000000"
+      scopes: ["https://graph.microsoft.com/.default"]
+      client_secret_env: "ENTRA_CLIENT_SECRET"
+    sleeptime: 300
+    timeout: 30
+    #params:
+    #  "$top": "1000"         # optional, 1-1000
+    collector:
+      type: "entra_directory_audit"
+      initial_lookback_hours: 24
+      settle_minutes: 30      # optional, 10-1440, default 30
+    outputs: ["siem-webhook"]
+```
+
+- The app registration needs the `AuditLog.Read.All` application permission. Reading sign-ins also needs an Entra ID P1 or P2 license. Only `auth_type: oauth2` is accepted.
+- Use one source entry per feed. The endpoint must be `https` and its path must end in the path of its type, so a beta endpoint is refused at startup. National-cloud hosts are accepted.
+- `$top` is the only parameter accepted, and is sent only when set. Microsoft documents the 1,000 maximum for sign-ins and gives none for directory audits. The collector manages `$filter`, `$orderby`, `$skip` and `$skiptoken`. Other parameters are refused at startup.
+- Each window runs from the checkpoint to now minus `settle_minutes`, in whole UTC seconds, and asks for oldest first. Records reach the outputs at least `settle_minutes` after they happen. A record Microsoft publishes later than that can be missed.
+- `@odata.nextLink` is followed whole until it is absent, including through empty pages. Links to another origin are refused.
+- A window that is read to its end is sorted by the collector. A longer window, cut at the page limit of one poll, must arrive oldest first; if it does not, the poll fails and nothing is skipped. If Graph rejects the query, for example the sort on sign-ins, every poll fails with its status code.
+- Records are keyed by `id`, as opaque text, and ordered by the time field, to the millisecond. A record with a missing or invalid `id` or time fails the poll.
+- Microsoft limits each app to 5 requests per 10 seconds per tenant. A `429` waits for `Retry-After`, or one minute without it. A `403`, such as a missing permission, fails the poll.
+- Entra keeps these logs for 7 days on the free tier and 30 days with P1 or P2. An outage longer than that loses records.
+- Records contain personal data, including names, email addresses and IP addresses. Route them only to outputs that are approved for that data.
 
 ## Building
 
@@ -525,7 +572,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ## Features
 
 - Multiple API monitoring, each source polled independently
-- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`
+- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in` (the Entra types are not yet tested against a live tenant)
 - Per-output checkpoints saved atomically in `state_dir`
 - Named outputs: `webhook` and `syslog` (`tls`, `tcp` or `udp`), plus `apilogremote`
 - Per-source routing with `outputs`
@@ -548,7 +595,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ```
 .
 ├── api/                # API client implementations
-├── collector/          # Checkpointed audit log collectors (GitHub, Atlassian, Jira, Stripe)
+├── collector/          # Checkpointed audit log collectors (GitHub, Atlassian, Jira, Stripe, Entra)
 ├── config/             # Configuration loading and validation
 ├── heartbeat/          # Periodic heartbeat sender
 ├── internal/testcerts/ # Throwaway certificates for tests

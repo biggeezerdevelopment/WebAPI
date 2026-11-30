@@ -168,17 +168,19 @@ apilogremote:
 #      outputs: ["siem-webhook"]
 
 # Microsoft Entra directory audits through Microsoft Graph, added under webapi.
-# auth_type "oauth2" uses the client-credentials grant and works on plain
-# sources only. Set exactly one credential: client_secret, client_secret_env, or
+# For sign-ins, use type "entra_sign_in" and the path /v1.0/auditLogs/signIns in
+# a second entry. Neither type has been tested against a live tenant yet. The app
+# needs the AuditLog.Read.All application permission, and sign-ins also need an
+# Entra ID P1 or P2 license. Only auth_type "oauth2" (the client-credentials
+# grant) and an https endpoint are accepted. Set exactly one credential: client_secret, client_secret_env, or
 # client_cert_file with client_key_file. Do not set api_key or api_password.
 # Tokens stay in memory and refresh at the later of 2 minutes before expiry and
 # half their lifetime. A 401 drops the token; the next request fetches a new
 # one. -check-config loads the credential but fetches no token.
 # The token request uses system roots with full verification; a tls block or
 # skip_verify on the source applies only to the endpoint, not to token_url.
-# As a plain source this example re-sends the first Graph page on every poll
-# and does not follow @odata.nextLink; paging and dedup come with the planned
-# Entra collector.
+# $filter, $orderby, $skip and $skiptoken are managed by the collector and must
+# not be set. Records hold personal data such as names, emails and IP addresses.
 #    - enabled: true
 #      name: "entra-directory-audits"
 #      subject: "EntraDirectoryAudits"
@@ -197,6 +199,12 @@ apilogremote:
 #        # PKCS#8), at least 2048 bits:
 #        #client_cert_file: "/etc/webapi/entra.crt"
 #        #client_key_file: "/etc/webapi/entra.key"
+#      #params:
+#      #  "$top": "1000"          # Optional, 1-1000
+#      collector:
+#        type: "entra_directory_audit"
+#        initial_lookback_hours: 24  # 1-4320, used for outputs with no checkpoint
+#        settle_minutes: 30       # Optional, 10-1440, default 30
 #      outputs: ["siem-webhook"]
 
 webapi:
