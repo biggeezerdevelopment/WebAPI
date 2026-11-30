@@ -110,6 +110,8 @@ type WebAPI struct {
 	// output's tls section. nil means system roots and SkipVerify; use
 	// TLSOptions rather than reading it directly.
 	TLS *tlsconfig.Options `yaml:"tls"`
+	// OAuth2 configures auth_type oauth2; it must be nil for other auth types.
+	OAuth2 *OAuth2 `yaml:"oauth2"`
 
 	// These record which keys YAML named, even with empty values.
 	apiKeySet         bool
@@ -261,6 +263,9 @@ func (w *WebAPI) validate() error {
 		if password == "" {
 			return errors.New("auth_type basic requires api_password or api_password_env")
 		}
+	}
+	if err := w.validateOAuth2(); err != nil {
+		return err
 	}
 	if w.TLS != nil && (w.skipVerifySet || w.SkipVerify) {
 		return errors.New("skip_verify and tls cannot both be set: use tls.skip_verify")
