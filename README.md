@@ -81,7 +81,7 @@ webapi:
       outputs: ["siem-webhook"] # Optional routing, see Log Outputs
 ```
 
-**Source TLS.** A `webapi` entry accepts an optional `tls` section with `ca_file`, `cert_file` and `key_file` (mutual TLS), `server_name` and `skip_verify`. The rules match output TLS (see **TLS** under Log Outputs), including TLS 1.2 or later. The top-level `skip_verify` is shorthand for `tls.skip_verify`. Setting a top-level `skip_verify`, even `false`, together with `tls` is a startup error, so there is one place to look. A bad TLS file is a startup error that names the source and the file.
+**Source TLS.** A `webapi` entry accepts an optional `tls` section with `ca_file`, `cert_file` and `key_file` (mutual TLS), `server_name` and `skip_verify`. The rules match output TLS (see **TLS** under Log Outputs), including TLS 1.2 or later. The top-level `skip_verify` is shorthand for `tls.skip_verify`. Setting a top-level `skip_verify`, even `false`, together with `tls` is a startup error, so there is one place to look. A bad TLS file is a startup error that names the source and the file. With `auth_type: oauth2` these settings apply only to the API endpoint, not to the token request.
 
 ### Log Outputs
 
@@ -360,15 +360,16 @@ webapi:
       # client_key_file: "/etc/webapi/entra.key"
   ```
 
+  - This example is a plain source: it re-delivers the first Graph page on every poll and does not follow `@odata.nextLink`. Paging and deduplication come with the planned Entra collector.
   - `token_url` must be an absolute `https` URL. `client_id` is required. `scopes` needs at least one entry, with no blank entries or spaces; they are sent joined by spaces.
   - Set exactly one credential: `client_secret` or `client_secret_env`, or both `client_cert_file` and `client_key_file`. `oauth2` cannot be combined with `api_key`, `api_key_env`, `api_username`, `api_password` or `api_password_env`, and an `oauth2` block needs `auth_type: oauth2`.
   - A certificate login signs a short-lived RS256 assertion. The client's own certificate must be the first `CERTIFICATE` block in `client_cert_file`. The key must be unencrypted RSA (PKCS#1 or PKCS#8), at least 2048 bits, and match the certificate.
-  - The token request uses the source's TLS settings and `timeout` and does not follow redirects. The reply needs an `access_token` and a `token_type` of `Bearer`.
+  - The token request uses its own TLS settings (system roots, full verification, TLS 1.2 or later). The source's `tls` block and `skip_verify` apply only to the API endpoint, never to `token_url`. The token request uses the source's `timeout` and does not follow redirects. The reply needs an `access_token` and a `token_type` of `Bearer`.
   - Tokens are cached in memory. A token is refreshed at the later of 2 minutes before it expires and half its lifetime. A missing or non-numeric `expires_in`, or one below 60, counts as 60 seconds; values are capped at 24 hours.
   - Concurrent callers share one token request. A caller waiting on another's request stops when its own request is cancelled. If the request fails, the waiting callers get the same error with no back-to-back retries, and a later poll requests a new token.
   - If the token request fails, no API request is sent. If the API answers `401`, the token that was sent is dropped (only if it is still the cached one) and the next request fetches a new one. The refused request is not retried immediately.
   - `-check-config` validates the block and reads the secret or loads the certificate and key, but makes no token request.
-  - A failed token request is reported as `oauth2 token request failed: status <code>[: <error>][: <error_description>]`. Control characters are removed first, then any echoed secret or assertion is replaced with `[redacted]`, and each field is cut to 200 characters. No error contains the secret, assertion, token, raw response body, file contents or URL.
+  - A failed token request is reported as `oauth2 token request failed: status <code>[: <error>][: <error_description>]`. Control characters are removed first, then any echoed secret or assertion is replaced with `[redacted]`, and each field is cut to 200 characters. Errors never contain the secret, assertion, token, raw response body or file contents, and the agent strips URLs from its own transport errors. The `error` and `error_description` text from the token server is quoted after redaction, so it can include whatever the server put there, such as a URL.
 - Each collector type sets the auth it needs. `github_audit` requires `method: get`, `auth_type: apikey`, a usable `state_dir`, and at least one output. Its endpoint must have no query string. It manages `after`, `before`, `page`, and the `created:` qualifier, so they cannot be configured. Other `phrase` filters are kept.
 - Each output has its own checkpoint: the newest delivered timestamp and the event IDs delivered at that timestamp. An output's batch stops at its first failed record and resumes from its checkpoint on a later poll, so one output being down does not block another or lose its backlog while GitHub retains the events.
 - Caught-up outputs are fetched first. An output that keeps failing is retried with a doubling delay of up to one hour, so its backlog fetches do not use up the GitHub rate limit. The delay resets when the output makes progress or the agent restarts.
@@ -568,7 +569,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 - A failed collector poll is logged and forwards nothing. The next poll resumes from each output's checkpoint.
 - Output sends, including `apilogremote`, are retried up to 3 times within the output's `timeout` (`api_timeout` for `apilogremote`). A redirect that is not followed is not retried. Failures and dropped records are logged with the source and output names.
 - A collector output that keeps failing is retried with a doubling delay of up to one hour.
-- An invalid config, an unset or empty environment variable, a bad TLS file on a source or output, or a corrupt state file stops startup. Errors name the variable, never its value.
+- An invalid config, an unset or empty environment variable, a bad TLS file on a source or output, a bad oauth2 certificate or key file, or a corrupt state file stops startup. Errors name the variable, never its value.
 - The heartbeat reports poll and delivery errors, with credentials removed from the error text.
 - On SIGINT or SIGTERM the agent stops polling and waits up to 30 seconds for in-flight requests and deliveries, then closes its outputs. It exits 0, or 1 if that wait timed out. A second signal exits at once. A poll or delivery cut off by shutdown is not reported or forwarded, and its checkpoint does not advance.
 

@@ -16,10 +16,10 @@ The agent reads credentials from one of two places:
 
 | Source | Use |
 |---|---|
-| Inline config values (`api_key`, `api_password`, output header `value`) | Do not use for secrets |
-| Environment variables named by `api_key_env`, `api_password_env` and output header `value_env` | Recommended |
+| Inline config values (`api_key`, `api_password`, `oauth2.client_secret`, output header `value`) | Do not use for secrets |
+| Environment variables named by `api_key_env`, `api_password_env`, `oauth2.client_secret_env` and output header `value_env` | Recommended |
 
-- The agent does not load `.env` files and does not read secrets from files. The service manager must put the variables in the process environment.
+- The agent does not load `.env` files and reads no secrets from files, except an OAuth2 client private key (`oauth2.client_key_file`), which the agent itself reads at startup as the service user. The service manager must put the variables in the process environment.
 - Setting both the inline key and its `_env` form is an error.
 - The agent checks each named variable when it loads the config. If a variable is unset, empty or contains invalid characters, the agent refuses to start. The error names the variable, never its value.
 
@@ -80,6 +80,7 @@ $env:GOOS = "windows"; $env:GOARCH = "amd64"; go build -o webapi-agent.exe
 | `/etc/webapi/` | `root:webapi` | `0750` | Working directory |
 | `/etc/webapi/config.yml` | `root:webapi` | `0640` | Configuration, no secrets |
 | `/etc/webapi/webapi.env` | `root:root` | `0600` | Secrets as `KEY=value` lines |
+| `/etc/webapi/entra.key` | `root:webapi` | `0640` | OAuth2 client private key (`client_key_file`), read by the agent as `webapi` |
 | `/var/lib/webapi/state` | `webapi:webapi` | `0700` | Collector checkpoints |
 
 The service runs with `WorkingDirectory=/etc/webapi`. In `config.yml`, set an absolute state directory:
@@ -195,6 +196,7 @@ Run every command below in an elevated PowerShell.
 |---|---|---|
 | `C:\Program Files\WebAPI\webapi-agent.exe` | Read and execute (default) | Binary |
 | `C:\ProgramData\WebAPI\config.yml` | Read | Configuration, no secrets |
+| `C:\ProgramData\WebAPI\entra.key` | Read | OAuth2 client private key (`client_key_file`), if used |
 | `C:\ProgramData\WebAPI\state\` | Modify | Collector checkpoints |
 | `C:\ProgramData\WebAPI\logs\` | Modify | Agent output captured by NSSM |
 
@@ -370,7 +372,9 @@ AWS ECS task definition, from Secrets Manager or SSM Parameter Store:
 
 ### Keep Secrets out of `config.yml`
 
-Use `api_key_env`, `api_password_env` and `value_env` for every credential. Then `config.yml` holds no secrets and can be reviewed, versioned and shared.
+Use `api_key_env`, `api_password_env`, `oauth2.client_secret_env` and `value_env` for every credential. Then `config.yml` holds no secrets and can be reviewed, versioned and shared.
+
+An OAuth2 certificate login (`client_cert_file`, `client_key_file`) is the exception: the agent itself reads the private key at startup, as the service user. On Linux make the key readable by that user and nobody else, for example `sudo install -o root -g webapi -m 0640 entra.key /etc/webapi/entra.key`, or deliver it with systemd `LoadCredential=` and point `client_key_file` at the credentials path. On Windows keep it under `C:\ProgramData\WebAPI`, whose ACL grants read only to `svc-webapi`, SYSTEM and Administrators.
 
 ```yaml
 # Source credential
@@ -418,7 +422,9 @@ headers:
 ## Verification Checklist
 
 - [ ] `config.yml` contains no inline keys, passwords or header secrets.
-- [ ] Every credential uses `api_key_env`, `api_password_env` or `value_env`.
+- [ ] Every credential uses `api_key_env`, `api_password_env`, `oauth2.client_secret_env` or `value_env`.
+- [ ] Linux: each OAuth2 `client_key_file` is owned `root:webapi` with mode `0640` (or delivered with systemd `LoadCredential=`).
+- [ ] Windows: each OAuth2 `client_key_file` is readable only by SYSTEM, Administrators and `svc-webapi`.
 - [ ] The service's working directory is the folder that holds `config.yml`.
 - [ ] `state_dir` is an absolute path that the service account can write to.
 - [ ] If any output has a `spool`, `state_dir` is set, the volume has room for the sum of every `max_size_mb`, and only the service account can read `state_dir`.
