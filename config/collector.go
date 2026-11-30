@@ -25,6 +25,12 @@ const (
 	// CollectorTypeStripeActivityLogs polls a Stripe account's security
 	// history through the Activity Logs API.
 	CollectorTypeStripeActivityLogs = "stripe_activity_logs"
+	// CollectorTypeEntraDirectoryAudit polls Microsoft Entra directory audits
+	// through Microsoft Graph v1.0.
+	CollectorTypeEntraDirectoryAudit = "entra_directory_audit"
+	// CollectorTypeEntraSignIn polls Microsoft Entra sign-ins through
+	// Microsoft Graph v1.0.
+	CollectorTypeEntraSignIn = "entra_sign_in"
 
 	// AuthTypeAPIKey sends api_key as a bearer token.
 	AuthTypeAPIKey = "apikey"
@@ -53,8 +59,8 @@ type Collector struct {
 	// rather than treated as omitted.
 	InitialLookbackHours *int `yaml:"initial_lookback_hours"`
 	// SettleMinutes holds back records created less than this many minutes
-	// ago. Only stripe_activity_logs accepts it. A pointer, so an explicit 0
-	// is rejected rather than treated as omitted.
+	// ago. Only stripe_activity_logs and the Entra types accept it. A
+	// pointer, so an explicit 0 is rejected rather than treated as omitted.
 	SettleMinutes *int `yaml:"settle_minutes"`
 }
 
@@ -147,14 +153,17 @@ func resolveSecret(key, inline string, inlineSet bool, envName string, envSet bo
 type collectorRules struct {
 	authType string
 	params   func(w *WebAPI) error
+	settle   bool // settle_minutes is accepted
 }
 
 // collectorValidators selects the per-type rules by collector.type.
 var collectorValidators = map[string]collectorRules{
-	CollectorTypeGitHubAudit:        {authType: AuthTypeAPIKey, params: validateGitHubAuditParams},
-	CollectorTypeAtlassianOrgAudit:  {authType: AuthTypeAPIKey, params: validateAtlassianOrgAuditParams},
-	CollectorTypeJiraAudit:          {authType: AuthTypeBasic, params: validateJiraAuditParams},
-	CollectorTypeStripeActivityLogs: {authType: AuthTypeAPIKey, params: validateStripeActivityLogs},
+	CollectorTypeGitHubAudit:         {authType: AuthTypeAPIKey, params: validateGitHubAuditParams},
+	CollectorTypeAtlassianOrgAudit:   {authType: AuthTypeAPIKey, params: validateAtlassianOrgAuditParams},
+	CollectorTypeJiraAudit:           {authType: AuthTypeBasic, params: validateJiraAuditParams},
+	CollectorTypeStripeActivityLogs:  {authType: AuthTypeAPIKey, params: validateStripeActivityLogs, settle: true},
+	CollectorTypeEntraDirectoryAudit: {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/directoryAudits"), settle: true},
+	CollectorTypeEntraSignIn:         {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/signIns"), settle: true},
 }
 
 // CheckAuth reports whether the entry is configured for authType with a
@@ -177,6 +186,11 @@ func (w *WebAPI) CheckAuth(authType string) error {
 		if w.AuthType != AuthTypeBasic || w.APIUsername == "" || password == "" {
 			return errors.New("collector requires auth_type basic with api_username and api_password or api_password_env")
 		}
+	case AuthTypeOAuth2:
+		// validateOAuth2 has already checked the block and its credential.
+		if w.AuthType != AuthTypeOAuth2 || w.OAuth2 == nil {
+			return errors.New("collector requires auth_type oauth2 with an oauth2 block")
+		}
 	default:
 		return fmt.Errorf("unsupported auth_type %q", authType)
 	}
@@ -197,8 +211,9 @@ func (w *WebAPI) validateCollector(stateDir string) error {
 	if hours := c.LookbackHours(); hours < 1 || hours > MaxInitialLookbackHours {
 		return fmt.Errorf("collector.initial_lookback_hours must be between 1 and %d, got %d", MaxInitialLookbackHours, hours)
 	}
-	if c.SettleMinutes != nil && c.Type != CollectorTypeStripeActivityLogs {
-		return fmt.Errorf("collector.settle_minutes is only supported by %s", CollectorTypeStripeActivityLogs)
+	if c.SettleMinutes != nil && !rules.settle {
+		return fmt.Errorf("collector.settle_minutes is only supported by %s, %s and %s",
+			CollectorTypeStripeActivityLogs, CollectorTypeEntraDirectoryAudit, CollectorTypeEntraSignIn)
 	}
 	if !strings.EqualFold(w.Method, http.MethodGet) {
 		return errors.New("collector requires method get")
@@ -283,8 +298,8 @@ func validateStripeActivityLogs(w *WebAPI) error {
 	if !hasHeader(w.Headers, "Stripe-Version") {
 		return errors.New("collector requires a Stripe-Version header")
 	}
-	if m := w.Collector.SettleMinutes; m != nil && (*m < MinSettleMinutes || *m > MaxSettleMinutes) {
-		return fmt.Errorf("collector.settle_minutes must be between %d and %d, got %d", MinSettleMinutes, MaxSettleMinutes, *m)
+	if err := w.Collector.validateSettle(); err != nil {
+		return err
 	}
 	bare := map[string]bool{}
 	indexes := map[string][]int{}
@@ -320,6 +335,46 @@ func validateStripeActivityLogs(w *WebAPI) error {
 		}
 	}
 	return nil
+}
+
+// validateSettle bounds settle_minutes when it is set.
+func (c *Collector) validateSettle() error {
+	if m := c.SettleMinutes; m != nil && (*m < MinSettleMinutes || *m > MaxSettleMinutes) {
+		return fmt.Errorf("collector.settle_minutes must be between %d and %d, got %d", MinSettleMinutes, MaxSettleMinutes, *m)
+	}
+	return nil
+}
+
+// validateEntra returns the rules for one Microsoft Graph list. The path is
+// fixed to v1.0, so a beta or mismatched endpoint stops startup; any host is
+// allowed, for national clouds. $top is the only parameter, because the rest
+// belong to the collector or could change which records and fields come back.
+func validateEntra(path string) func(w *WebAPI) error {
+	return func(w *WebAPI) error {
+		u, err := url.Parse(w.Endpoint)
+		if err != nil || u.Scheme != "https" {
+			return errors.New("collector requires an https endpoint")
+		}
+		if !strings.HasSuffix(strings.ToLower(u.Path), strings.ToLower(path)) {
+			return fmt.Errorf("collector requires an endpoint path ending in %s", path)
+		}
+		if err := w.Collector.validateSettle(); err != nil {
+			return err
+		}
+		for key, value := range w.Params {
+			switch strings.ToLower(key) {
+			case "$filter", "$orderby", "$skip", "$skiptoken":
+				return fmt.Errorf("collector manages the %q parameter", key)
+			}
+			if key != "$top" {
+				return fmt.Errorf("unknown parameter %q for %s", key, w.Collector.Type)
+			}
+			if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 1000 {
+				return errors.New("collector requires params.$top to be a whole number from 1 to 1000")
+			}
+		}
+		return nil
+	}
 }
 
 // parseIndexedKey splits name[N] into name and N. N must be plain decimal
