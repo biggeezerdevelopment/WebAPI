@@ -519,15 +519,16 @@ webapi:
     outputs: ["siem-webhook"]
 ```
 
-- The app registration needs the `AuditLog.Read.All` application permission. Reading sign-ins also needs an Entra ID P1 or P2 license. Only `auth_type: oauth2` is accepted.
-- Use one source entry per feed. The endpoint must be `https` and its path must end in the path of its type, so a beta endpoint is refused at startup. National-cloud hosts are accepted.
-- `$top` is the only parameter accepted, and is sent only when set. Microsoft documents the 1,000 maximum for sign-ins and gives none for directory audits. The collector manages `$filter`, `$orderby`, `$skip` and `$skiptoken`. Other parameters are refused at startup.
+- `entra_sign_in` covers less than every sign-in. Microsoft documents the v1.0 list as interactive and successful federated sign-ins. Do not rely on it for non-interactive, service-principal or managed-identity sign-ins: asking for those takes a filter documented only in the beta API, which the collector does not support.
+- The app registration needs the `AuditLog.Read.All` application permission. Reading sign-ins also needs an Entra ID P1 or P2 license. Graph leaves `appliedConditionalAccessPolicies` out of sign-in records unless the app also has a permission such as `Policy.Read.ConditionalAccess`. Only `auth_type: oauth2` is accepted.
+- Use one source entry per feed. The endpoint must be `https` and its path must be exactly the path of its type, ignoring letter case, so a beta endpoint is refused at startup. It must not name port 443, which next links leave out. National-cloud hosts are accepted, but a token from one cloud does not work in another: change the endpoint host, the `token_url` host and the `scopes` together. `-check-config` fetches no token, so it does not catch a mix.
+- `$top` is the only parameter accepted, and is sent only when set. Microsoft documents the 1,000 maximum for sign-ins and gives none for directory audits. A poll can hold up to 100 pages past its checkpoint in memory before delivering, which at the sign-in default of 1,000 is 100,000 records after a long outage. A lower `$top` uses less memory, but makes a window longer than one poll more likely. The collector manages `$filter`, `$orderby`, `$skip` and `$skiptoken`. Other parameters are refused at startup.
 - Each window runs from the checkpoint to now minus `settle_minutes`, in whole UTC seconds, and asks for oldest first. Records reach the outputs at least `settle_minutes` after they happen. A record Microsoft publishes later than that can be missed.
 - `@odata.nextLink` is followed whole until it is absent, including through empty pages. Links to another origin are refused.
 - A window that is read to its end is sorted by the collector. A longer window, cut at the page limit of one poll, must arrive oldest first; if it does not, the poll fails and nothing is skipped. If Graph rejects the query, for example the sort on sign-ins, every poll fails with its status code.
 - Records are keyed by `id`, as opaque text, and ordered by the time field, to the millisecond. A record with a missing or invalid `id` or time fails the poll.
 - Microsoft limits each app to 5 requests per 10 seconds per tenant. A `429` waits for `Retry-After`, or one minute without it. A `403`, such as a missing permission, fails the poll.
-- Entra keeps these logs for 7 days on the free tier and 30 days with P1 or P2. An outage longer than that loses records.
+- Entra keeps these logs for 7 days on the free tier and 30 days with P1 or P2. An outage longer than that loses records, and an `initial_lookback_hours` above 168 (free) or 720 (P1 or P2) brings no older ones. How Graph answers a start time before its retention is not yet tested.
 - Records contain personal data, including names, email addresses and IP addresses. Route them only to outputs that are approved for that data.
 
 ## Building

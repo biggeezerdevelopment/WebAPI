@@ -399,7 +399,7 @@ headers:
 | Stripe Activity Logs | Restricted key with only **Activity logs: Read** |
 | Atlassian organization audit | Organization admin API key scoped to `read:events:admin` |
 | Jira audit records | API token for an account with the **Administer Jira** global permission |
-| Microsoft Entra audits and sign-ins | App registration with only the `AuditLog.Read.All` application permission |
+| Microsoft Entra audits and sign-ins | App registration with only the `AuditLog.Read.All` application permission, plus `Policy.Read.ConditionalAccess` if sign-in records must include Conditional Access results |
 | Webhook output | A credential that can only write to the ingest endpoint |
 
 ### Manage the Key Lifecycle
