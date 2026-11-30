@@ -2,12 +2,14 @@ package oauth2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -284,8 +286,9 @@ func TestTokenErrorTextIsCleanedAndCut(t *testing.T) {
 	if !strings.HasPrefix(msg, prefix) || strings.ContainsAny(msg, "\n\r") {
 		t.Fatalf("err = %q", msg)
 	}
-	if got, want := strings.Count(msg, "x"), 200-len("AADSTS7000215:Invalid "); got != want {
-		t.Fatalf("description holds %d x characters, want %d (cut at 200)", got, want)
+	desc := msg[strings.Index(msg, "invalid_client: ")+len("invalid_client: "):]
+	if got := len([]rune(desc)); got != maxErrorText || !strings.HasSuffix(desc, "…") {
+		t.Fatalf("description %q has %d runes, want %d ending in an ellipsis", desc, got, maxErrorText)
 	}
 }
 
@@ -346,5 +349,147 @@ func TestTokenStopsWhenContextCanceled(t *testing.T) {
 	}
 	if err != nil && strings.Contains(err.Error(), ts.URL) {
 		t.Fatalf("err %q contains the URL", err)
+	}
+}
+
+// TestTokenErrorsRedactAcrossControlCharacters checks that a credential split
+// by a control character in the reply is still redacted.
+func TestTokenErrorsRedactAcrossControlCharacters(t *testing.T) {
+	split := func(v string) string {
+		if len(v) < 5 {
+			return v
+		}
+		return v[:5] + "\x00\n" + v[5:]
+	}
+	ts := newTokenServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		_ = r.ParseForm()
+		desc := split(r.PostForm.Get("client_secret")) + " " + split(r.PostForm.Get("client_assertion"))
+		body, _ := json.Marshal(map[string]string{"error": "invalid_client", "error_description": desc})
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write(body)
+	})
+	cert := mustLoad(t, testcerts.NewRSA(t, 2048, false))
+	for _, cred := range []string{"secret", "certificate"} {
+		cfg := Config{TokenURL: ts.URL + "/token", ClientID: "client-1", Scopes: []string{"s"}}
+		if cred == "secret" {
+			cfg.ClientSecret = "s3cr3t-value"
+		} else {
+			cfg.Certificate = cert
+		}
+		_, err := NewSource(cfg, ts.Client()).Token(context.Background())
+		if err == nil {
+			t.Fatalf("%s: Token succeeded", cred)
+		}
+		for _, leak := range []string{"s3cr3", "t-value", "eyJ"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Fatalf("%s: err %q contains %q", cred, err, leak)
+			}
+		}
+	}
+}
+
+func TestTokenWaiterStopsWhenContextCanceled(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ts := newTokenServer(t, func(w http.ResponseWriter, r *http.Request, n int32) {
+		close(started)
+		<-release
+		bearer("3600")(w, r, n)
+	})
+	s := secretSource(ts)
+	first := make(chan error, 1)
+	go func() { _, err := s.Token(context.Background()); first <- err }()
+	<-started
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { _, err := s.Token(ctx); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting caller ignored its canceled context")
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first caller: %v", err)
+	}
+}
+
+func TestWaitersShareAFailedFetch(t *testing.T) {
+	const callers = 8
+	release := make(chan struct{})
+	ts := newTokenServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	s := secretSource(ts)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = s.Token(context.Background())
+		}()
+	}
+	// Every caller has noted the fetch count before the fetch may fail.
+	for deadline := time.Now().Add(5 * time.Second); s.arrived.Load() < callers; {
+		if time.Now().After(deadline) {
+			t.Fatal("callers did not all arrive")
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	wg.Wait()
+	if got := ts.fetches.Load(); got != 1 {
+		t.Fatalf("%d fetches, want 1", got)
+	}
+	for i, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "status 500") {
+			t.Fatalf("caller %d err = %v", i, err)
+		}
+	}
+	// The failure is not cached: a later call fetches again.
+	if _, err := s.Token(context.Background()); err == nil {
+		t.Fatal("Token succeeded against a failing server")
+	}
+	if got := ts.fetches.Load(); got != 2 {
+		t.Fatalf("%d fetches after a later call, want 2", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTokenStopsWhenContextCanceledDuringBodyRead(t *testing.T) {
+	ts := newTokenServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		w.Header().Set("Content-Length", "1000")
+		w.Write([]byte("{"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel once the headers have arrived, so the cancellation hits the body read.
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := ts.Client().Transport.RoundTrip(r)
+		cancel()
+		return resp, err
+	})}
+	s := NewSource(Config{TokenURL: ts.URL + "/token", ClientSecret: "s3cr3t-value"}, client)
+	_, err := s.Token(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestNewSourceAcceptsNilClient(t *testing.T) {
+	s := NewSource(Config{TokenURL: "https://example.invalid/token", ClientSecret: "x"}, nil)
+	if s == nil || s.client == nil {
+		t.Fatal("NewSource(nil client) returned no client")
 	}
 }

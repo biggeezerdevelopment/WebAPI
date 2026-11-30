@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -51,36 +52,96 @@ type Source struct {
 	client *http.Client
 	now    func() time.Time
 
-	// mu is held for a whole fetch, so callers that arrive during one wait
-	// for it and then share its token.
+	// fetching is a 1-slot semaphore that serialises fetches. It is a channel
+	// rather than a mutex so that a caller waiting for a fetch to finish can
+	// also give up when its own context is done.
+	fetching chan struct{}
+	// arrived counts Token calls that found no usable token. Tests use it to
+	// know that every caller has queued before a fetch is allowed to finish.
+	arrived atomic.Int32
+
+	// mu guards the fields below. It is never held across I/O, so Invalidate
+	// never waits for a fetch.
 	mu      sync.Mutex
 	token   string
 	refresh time.Time
+	// fetchSeq counts finished fetches, and fetchErr is the error of the
+	// latest one (nil if it succeeded or the caller's own context ended it).
+	fetchSeq uint64
+	fetchErr error
 }
 
 // NewSource returns a Source that requests tokens with a copy of client that
-// never follows redirects, so the credential cannot reach another host.
+// never follows redirects, so the credential cannot reach another host. A nil
+// client means a copy of http.DefaultClient.
 func NewSource(cfg Config, client *http.Client) *Source {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	c := *client
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Source{cfg: cfg, client: &c, now: time.Now}
+	return &Source{cfg: cfg, client: &c, now: time.Now, fetching: make(chan struct{}, 1)}
+}
+
+// cached returns the token if it is usable. The caller holds mu.
+func (s *Source) cached() (string, bool) {
+	if s.token != "" && s.now().Before(s.refresh) {
+		return s.token, true
+	}
+	return "", false
 }
 
 // Token returns the cached token, or fetches a new one when none is cached or
-// the cached one has reached its refresh point. A failed fetch caches nothing,
-// so the next call tries again.
+// the cached one has reached its refresh point. Callers that arrive during a
+// fetch wait for it and share its outcome: its token, or its error, so a
+// failing token endpoint is hit once rather than once per waiting caller. A
+// caller that arrives after a failed fetch has finished fetches again.
 func (s *Source) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.token != "" && s.now().Before(s.refresh) {
-		return s.token, nil
+	if tok, ok := s.cached(); ok {
+		s.mu.Unlock()
+		return tok, nil
 	}
-	s.token = ""
-	issued := s.now()
-	token, lifetime, err := s.fetch(ctx)
-	if err != nil {
+	seq := s.fetchSeq
+	s.mu.Unlock()
+	s.arrived.Add(1)
+
+	select {
+	case s.fetching <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-s.fetching }()
+
+	s.mu.Lock()
+	if tok, ok := s.cached(); ok {
+		s.mu.Unlock()
+		return tok, nil
+	}
+	if s.fetchSeq != seq && s.fetchErr != nil {
+		err := s.fetchErr
+		s.mu.Unlock()
 		return "", err
 	}
+	s.token = ""
+	s.mu.Unlock()
+
+	issued := s.now()
+	token, lifetime, err := s.fetch(ctx)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fetchSeq++
+	if err != nil {
+		// An error caused by this caller's own cancellation says nothing
+		// about the endpoint, so waiters with live contexts must not get it.
+		s.fetchErr = err
+		if ctx.Err() != nil {
+			s.fetchErr = nil
+		}
+		return "", err
+	}
+	s.fetchErr = nil
 	s.token, s.refresh = token, refreshPoint(issued, lifetime)
 	return token, nil
 }
@@ -138,6 +199,9 @@ func (s *Source) fetch(ctx context.Context) (string, time.Duration, error) {
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", 0, fmt.Errorf("oauth2 token request canceled: %w", ctxErr)
+		}
 		return "", 0, errors.New("oauth2 token request failed: error reading the response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -203,24 +267,26 @@ func statusError(code int, body []byte, sent ...string) error {
 	return errors.New(msg)
 }
 
-// cleanText replaces each sent credential, removes control characters and
-// cuts the text to maxErrorText runes. Credentials are replaced before the
-// cut, so a cut cannot leave part of one behind.
+// cleanText removes control characters, replaces each sent credential, and
+// cuts the text to maxErrorText runes (199 plus an ellipsis). Control
+// characters go first, so a credential the server echoes with one inside it is
+// still found; credentials are replaced before the cut, so the cut cannot
+// leave part of one behind.
 func cleanText(s string, sent []string) string {
-	for _, v := range sent {
-		if v != "" {
-			s = strings.ReplaceAll(s, v, "[redacted]")
-		}
-	}
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
 		}
 		return r
 	}, s)
+	for _, v := range sent {
+		if v != "" {
+			s = strings.ReplaceAll(s, v, "[redacted]")
+		}
+	}
 	s = strings.TrimSpace(s)
 	if r := []rune(s); len(r) > maxErrorText {
-		s = string(r[:maxErrorText]) + "…"
+		s = string(r[:maxErrorText-1]) + "…"
 	}
 	return s
 }
