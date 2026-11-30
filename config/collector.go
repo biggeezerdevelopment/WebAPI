@@ -345,8 +345,8 @@ func (c *Collector) validateSettle() error {
 	return nil
 }
 
-// validateEntra returns the rules for one Microsoft Graph list. The path is
-// fixed to v1.0, so a beta or mismatched endpoint stops startup; any host is
+// validateEntra returns the rules for one Microsoft Graph list. The whole path
+// is fixed, so a beta or mismatched endpoint stops startup; any host is
 // allowed, for national clouds. $top is the only parameter, because the rest
 // belong to the collector or could change which records and fields come back.
 func validateEntra(path string) func(w *WebAPI) error {
@@ -355,8 +355,13 @@ func validateEntra(path string) func(w *WebAPI) error {
 		if err != nil || u.Scheme != "https" {
 			return errors.New("collector requires an https endpoint")
 		}
-		if !strings.HasSuffix(strings.ToLower(u.Path), strings.ToLower(path)) {
-			return fmt.Errorf("collector requires an endpoint path ending in %s", path)
+		if !strings.EqualFold(u.Path, path) {
+			return fmt.Errorf("collector requires the endpoint path to be %s", path)
+		}
+		// Next links leave the default port out, so paging would be refused as
+		// another origin.
+		if u.Port() == "443" {
+			return errors.New("collector endpoint must not name port 443, the https default")
 		}
 		if err := w.Collector.validateSettle(); err != nil {
 			return err

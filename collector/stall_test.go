@@ -44,6 +44,11 @@ func TestStalledOutputBacksOffWithoutBlockingOthers(t *testing.T) {
 	if !errors.Is(err, errNoProgress) {
 		t.Fatalf("err = %v, want errNoProgress", err)
 	}
+	for _, name := range []string{"per_page", "limit", "$top"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("err = %v, does not name %s", err, name)
+		}
+	}
 	wantIDs(t, healthy, "new")
 	wantIDs(t, stalled)
 

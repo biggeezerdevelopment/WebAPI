@@ -57,6 +57,7 @@ func TestEntraCollectorValidation(t *testing.T) {
 		"audit":          {audit, entraAuditURL, "", "", ""},
 		"sign-in":        {signIn, entraSignInURL, "", "", ""},
 		"national cloud": {audit, "https://graph.microsoft.us/v1.0/auditLogs/directoryAudits", "", "", ""},
+		"other port":     {audit, "https://127.0.0.1:8443/v1.0/auditLogs/directoryAudits", "", "", ""},
 		"path case":      {signIn, "https://graph.microsoft.com/v1.0/auditlogs/signins", "", "", ""},
 		"top 1":          {audit, entraAuditURL, "", entraParam("$top", "1"), ""},
 		"top 1000":       {signIn, entraSignInURL, "", entraParam("$top", "1000"), ""},
@@ -73,8 +74,8 @@ func TestEntraCollectorValidation(t *testing.T) {
 		want string
 	}
 	invalid := map[string]bad{
-		"audit type, sign-in path": {entraCase{audit, entraSignInURL, "", "", ""}, "path ending in /v1.0/auditLogs/directoryAudits"},
-		"sign-in type, audit path": {entraCase{signIn, entraAuditURL, "", "", ""}, "path ending in /v1.0/auditLogs/signIns"},
+		"audit type, sign-in path": {entraCase{audit, entraSignInURL, "", "", ""}, "path to be /v1.0/auditLogs/directoryAudits"},
+		"sign-in type, audit path": {entraCase{signIn, entraAuditURL, "", "", ""}, "path to be /v1.0/auditLogs/signIns"},
 		"github with oauth2":       {entraCase{CollectorTypeGitHubAudit, entraAuditURL, "", "", ""}, "auth_type apikey"},
 		"atlassian with oauth2":    {entraCase{CollectorTypeAtlassianOrgAudit, entraAuditURL, "", "", ""}, "auth_type apikey"},
 		"jira with oauth2":         {entraCase{CollectorTypeJiraAudit, entraAuditURL, "", "", ""}, "auth_type basic"},
@@ -88,8 +89,11 @@ func TestEntraCollectorValidation(t *testing.T) {
 			"api key auth":   {entraCase{typ, endpoint, apiKey, "", ""}, "requires auth_type oauth2"},
 			"no auth":        {entraCase{typ, endpoint, `    auth_type: "none"`, "", ""}, "requires auth_type oauth2"},
 			"http":           {entraCase{typ, strings.Replace(endpoint, "https:", "http:", 1), "", "", ""}, "https endpoint"},
-			"beta":           {entraCase{typ, strings.Replace(endpoint, "v1.0", "beta", 1), "", "", ""}, "path ending in"},
-			"longer path":    {entraCase{typ, endpoint + "/x", "", "", ""}, "path ending in"},
+			"beta":           {entraCase{typ, strings.Replace(endpoint, "v1.0", "beta", 1), "", "", ""}, "path to be"},
+			"path prefix":    {entraCase{typ, strings.Replace(endpoint, "/v1.0", "/beta/v1.0", 1), "", "", ""}, "path to be"},
+			"trailing slash": {entraCase{typ, endpoint + "/", "", "", ""}, "path to be"},
+			"port 443":       {entraCase{typ, strings.Replace(endpoint, ".com", ".com:443", 1), "", "", ""}, "must not name port 443"},
+			"longer path":    {entraCase{typ, endpoint + "/x", "", "", ""}, "path to be"},
 			"query":          {entraCase{typ, endpoint + "?a=b", "", "", ""}, "query string"},
 			"filter":         {entraCase{typ, endpoint, "", entraParam("$filter", "LEAK"), ""}, `manages the "$filter"`},
 			"filter case":    {entraCase{typ, endpoint, "", entraParam("$Filter", "LEAK"), ""}, `manages the "$Filter"`},

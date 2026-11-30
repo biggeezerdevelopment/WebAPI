@@ -543,7 +543,7 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 			break
 		}
 		if !passedFloor && carried+pages >= maxPagesPastFloor {
-			return nil, false, fmt.Errorf("%w: %d pages did not pass the checkpoint, increase the page size (per_page or limit)", errNoProgress, carried+pages)
+			return nil, false, fmt.Errorf("%w: %d pages did not pass the checkpoint, increase the page size (per_page, limit or $top)", errNoProgress, carried+pages)
 		}
 		if seen[next.String()] {
 			return nil, false, errors.New("pagination loop detected")
