@@ -79,3 +79,32 @@ func TestCheckConfigReportsBadOAuth2Key(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
 }
+
+func TestCheckConfigWithEntraCollectorStaysOffline(t *testing.T) {
+	pair := testcerts.NewRSA(t, 2048, false)
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	path := writeOAuth2Config(t, srv.URL+"/token", pair.CertFile, pair.KeyFile)
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The endpoint moves to the counting server, so a Graph request counts too.
+	body := strings.Replace(string(text), "https://graph.microsoft.com", srv.URL, 1)
+	body = "state_dir: \"" + filepath.ToSlash(t.TempDir()) + "\"\n" + body +
+		"    collector:\n      type: \"entra_directory_audit\"\n    outputs: [\"hook\"]\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"-config", path, "-check-config"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("-check-config made %d requests", n)
+	}
+}

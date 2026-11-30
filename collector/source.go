@@ -41,6 +41,10 @@ func sourceFor(w *config.WebAPI) (Source, error) {
 		return &jiraSource{source: w}, nil
 	case config.CollectorTypeStripeActivityLogs:
 		return &stripeSource{source: w}, nil
+	case config.CollectorTypeEntraDirectoryAudit:
+		return &entraSource{source: w, timeField: "activityDateTime"}, nil
+	case config.CollectorTypeEntraSignIn:
+		return &entraSource{source: w, timeField: "createdDateTime"}, nil
 	default:
 		return nil, fmt.Errorf("unknown collector.type %q", w.Collector.Type)
 	}
