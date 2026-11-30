@@ -29,6 +29,10 @@ type Client struct {
 	tokens *oauth2.Source
 }
 
+// tokenTLSOptions are the TLS options of the OAuth2 token request: system
+// roots with full verification. Tests replace it to trust an httptest server.
+var tokenTLSOptions = func() tlsconfig.Options { return tlsconfig.Options{} }
+
 // NewClient builds a client for a source. Its TLS settings come from the
 // source's tls section, or the top-level skip_verify, through tlsconfig, so a
 // bad certificate or key file is an error. Errors name files, never contents.
@@ -68,8 +72,18 @@ func NewClient(apiConfig *config.WebAPI) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Same TLS settings and timeout as the source; NewSource refuses redirects.
-		c.tokens = oauth2.NewSource(oc, &http.Client{Transport: tr, Timeout: client.Timeout})
+		// The token request never uses the source's tls settings: they are for
+		// the API, and skip_verify or a private CA must not reach the token
+		// host that receives the client secret or assertion. It uses the
+		// source's timeout; NewSource refuses redirects.
+		tokenTLS, err := tlsconfig.Build(tokenTLSOptions())
+		if err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+		c.tokens = oauth2.NewSource(oc, &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tokenTLS},
+			Timeout:   client.Timeout,
+		})
 	}
 	return c, nil
 }
