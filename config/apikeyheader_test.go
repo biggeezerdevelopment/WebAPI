@@ -40,6 +40,8 @@ func TestAPIKeyHeaderValidation(t *testing.T) {
 		"no auth":         {[]string{`    api_key_header: "X-Key"`}, "api_key_header requires auth_type apikey"},
 		"bad name":        {[]string{`    auth_type: "apikey"`, key, `    api_key_header: "X Key"`}, "api_key_header is not a valid header name"},
 		"authorization":   {[]string{`    auth_type: "apikey"`, key, `    api_key_header: "authorization"`}, "must not be Authorization"},
+		"content type":    {[]string{`    auth_type: "apikey"`, key, `    api_key_header: "content-type"`}, "must not be Content-Type"},
+		"host":            {[]string{`    auth_type: "apikey"`, key, `    api_key_header: "HOST"`}, "must not be Host"},
 		"also in headers": {[]string{`    auth_type: "apikey"`, key, `    api_key_header: "X-Key"`, `    headers:`, `      - key: "x-key"`, `        value: "LEAK"`}, "must not also be set in headers"},
 	} {
 		_, err := loadPlainSource(t, tc.lines...)

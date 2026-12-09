@@ -265,6 +265,11 @@ func (w *WebAPI) validate() error {
 		if strings.EqualFold(w.APIKeyHeader, "Authorization") {
 			return errors.New("api_key_header must not be Authorization, the default")
 		}
+		for _, name := range []string{"Host", "Content-Type", "Content-Length", "Cookie", "Transfer-Encoding"} {
+			if strings.EqualFold(w.APIKeyHeader, name) {
+				return fmt.Errorf("api_key_header must not be %s", name)
+			}
+		}
 		for _, h := range w.Headers {
 			if strings.EqualFold(h.Key, w.APIKeyHeader) {
 				return errors.New("api_key_header must not also be set in headers")

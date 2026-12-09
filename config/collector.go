@@ -68,6 +68,9 @@ const SigNozQueryPath = "/api/v5/query_range"
 // retention, so no row expires while offset paging walks the window.
 const SigNozMaxLookbackHours = 4296
 
+// SigNozMaxLimit is the largest params.limit SigNoz accepts (10001 is a 400).
+const SigNozMaxLimit = 10000
+
 // Collector selects source-specific polling for a webapi entry.
 type Collector struct {
 	Type string `yaml:"type"`
@@ -487,7 +490,7 @@ func validateSigNozAudit(w *WebAPI) error {
 		case key != "limit":
 			return fmt.Errorf("unknown parameter %q for %s", key, CollectorTypeSigNozAudit)
 		}
-		if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 10000 {
+		if n, err := strconv.Atoi(value); err != nil || n < 1 || n > SigNozMaxLimit {
 			return errors.New("collector requires params.limit to be a whole number from 1 to 10000")
 		}
 	}

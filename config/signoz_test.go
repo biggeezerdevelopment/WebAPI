@@ -133,3 +133,38 @@ func TestGETCollectorsStillRejectPost(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestOtherCollectorsKeepLookbackCap(t *testing.T) {
+	load := func(hours string) error {
+		_, err := loadYAML(t, lines(
+			`state_dir: "`+filepath.ToSlash(t.TempDir())+`"`,
+			`logoutputs:`,
+			`  - name: "hook"`,
+			`    enabled: true`,
+			`    type: "webhook"`,
+			`    url: "https://hooks.example.com/audit"`,
+			`    method: "POST"`,
+			`    timeout: 5`,
+			`webapi:`,
+			`  - enabled: true`,
+			`    name: "gh"`,
+			`    endpoint: "https://api.github.com/orgs/o/audit-log"`,
+			`    method: "get"`,
+			`    sleeptime: 60`,
+			`    timeout: 30`,
+			`    outputs: ["hook"]`,
+			`    auth_type: "apikey"`,
+			`    api_key: "inline-secret"`,
+			`    collector:`,
+			`      type: "github_audit"`,
+			`      initial_lookback_hours: `+hours,
+		))
+		return err
+	}
+	if err := load("4320"); err != nil {
+		t.Fatalf("4320: %v", err)
+	}
+	if err := load("4321"); err == nil || !strings.Contains(err.Error(), "between 1 and 4320") {
+		t.Fatalf("4321: err = %v", err)
+	}
+}
