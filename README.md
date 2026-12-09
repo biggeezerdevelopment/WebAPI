@@ -6,7 +6,7 @@ A Go-based agent that polls web APIs and audit logs and forwards each result to 
 
 This project implements a configurable agent that can:
 - Poll multiple web APIs at once, each on its own `sleeptime`
-- Collect audit logs from GitHub, Atlassian organizations, Jira Cloud, Stripe, Microsoft Entra and Twilio, with checkpointed, at-least-once delivery
+- Collect audit logs from GitHub, Atlassian organizations, Jira Cloud, Stripe, Microsoft Entra, Twilio and SigNoz, with checkpointed, at-least-once delivery
 - Route each source to named webhook or syslog outputs, or to `apilogremote`
 - Read credentials from environment variables instead of the config file
 - Send a periodic heartbeat so a SIEM can tell the agent is alive
@@ -68,6 +68,7 @@ webapi:
           value: "application/json"
       auth_type: "apikey"       # Authentication type
       api_key: "1234567890"     # API key for authentication
+      # api_key_header: "X-Api-Key"  # Optional, apikey only: send the key raw in this header instead of Authorization: Bearer
       skip_verify: true         # Shorthand for tls.skip_verify. Do not combine with tls
       # tls:                    # Same options and rules as an output's tls
       #   ca_file: "/etc/webapi/certs/internal-ca.pem"
@@ -158,7 +159,7 @@ logoutputs:
 - `tls` and `tcp` reuse one connection with octet-counted framing (RFC 5425) and reconnect after a failure. A record that was resent after a failed write can arrive twice.
 - `udp` sends one datagram per message. A message over 65,000 bytes is dropped with an error rather than truncated, and operating system limits on datagram size may be lower.
 
-**Delivery.** A source delivers to its outputs concurrently, so a slow or failed output does not block another. Each record is sent as one request or message and retried up to 3 times with exponential backoff within the output's `timeout` (`api_timeout` for `apilogremote`). A redirect that is not followed (301, 302, 303, 307 or 308) fails after one attempt, because every retry would fail the same way. Failures are logged with the source and output names. Unless the output has a spool, records are not queued on disk. A record is dropped for such an output when its retries are exhausted or, for a source with several outputs, when that output's bounded in-memory queue is full. Each drop is logged. For a spooled output, a plain source's records are written to disk and sent in order, at least once, so they are not dropped for exhausted retries or a full queue. A crash, or a shutdown during a send, means that record is sent again after the next start. After a failure the worker backs off from 1 s, doubling up to 5 min, and never drops a record because a send failed. The spool's size and age limits, and corruption, can still drop records (see Spool). A permanent error, such as an oversized UDP syslog message or a refused redirect, is logged and the record is skipped. A disk error while appending is logged and counted as a delivery failure. The optional heartbeat (see Heartbeat) reports these outcomes. Collector sources (`github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events`) use the stronger delivery described below.
+**Delivery.** A source delivers to its outputs concurrently, so a slow or failed output does not block another. Each record is sent as one request or message and retried up to 3 times with exponential backoff within the output's `timeout` (`api_timeout` for `apilogremote`). A redirect that is not followed (301, 302, 303, 307 or 308) fails after one attempt, because every retry would fail the same way. Failures are logged with the source and output names. Unless the output has a spool, records are not queued on disk. A record is dropped for such an output when its retries are exhausted or, for a source with several outputs, when that output's bounded in-memory queue is full. Each drop is logged. For a spooled output, a plain source's records are written to disk and sent in order, at least once, so they are not dropped for exhausted retries or a full queue. A crash, or a shutdown during a send, means that record is sent again after the next start. After a failure the worker backs off from 1 s, doubling up to 5 min, and never drops a record because a send failed. The spool's size and age limits, and corruption, can still drop records (see Spool). A permanent error, such as an oversized UDP syslog message or a refused redirect, is logged and the record is skipped. A disk error while appending is logged and counted as a delivery failure. The optional heartbeat (see Heartbeat) reports these outcomes. Collector sources (`github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events`, `signoz_audit`) use the stronger delivery described below.
 
 **Spool.** Any `logoutputs` entry, and `apilogremote`, can have a `spool` block that queues records on disk until the output accepts them. Only plain sources are spooled. Collectors (which have their own checkpoints) and heartbeats bypass the spool.
 
@@ -330,6 +331,7 @@ webapi:
 ```
 
 - `api_key_env` works on any `webapi` entry and cannot be combined with `api_key`. The variable must be set and non-empty at startup.
+- `api_key_header` is optional on any `webapi` entry and needs `auth_type: apikey`. When set, the key (from `api_key` or `api_key_env`) is sent raw in that header instead of `Authorization: Bearer <key>`. It must be a valid HTTP header name, cannot be `Authorization` (any case), and cannot match a key in `headers` (any case).
 - `api_password_env` does the same for the basic-auth password (for example an API token) and cannot be combined with `api_password`. With `auth_type: basic`, startup fails unless `api_username` is set and a password resolves. Errors name the variable but never its value:
 
   ```yaml
@@ -480,7 +482,7 @@ webapi:
 - A filter value Stripe does not recognize makes every poll fail with status 400. Test new filters with a single request first.
 - The API has no time filter, so each poll walks the list from the oldest retained record. Stripe keeps records for 6 months. A poll costs about `ceil(N / limit) + 1` requests for `N` matching records. Use `sleeptime: 300` or more, and on a large account narrow the walk with `action_groups`.
 - The list is in record-ID order, and `created` can step back by about a second between records. Each record's checkpoint time is therefore the highest `created` seen so far in the walk. The record is still delivered unchanged. A late record listed after everything already delivered is still delivered.
-- Records created within the last `settle_minutes` are held back until a later poll. Stripe says records take at least 10 minutes to appear and gives no upper bound. The hold-back reduces, but does not remove, the risk of missing a record that Stripe inserts behind an output's checkpoint. `settle_minutes` is accepted only by this type, the Entra types and `twilio_monitor_events`.
+- Records created within the last `settle_minutes` are held back until a later poll. Stripe says records take at least 10 minutes to appear and gives no upper bound. The hold-back reduces, but does not remove, the risk of missing a record that Stripe inserts behind an output's checkpoint. `settle_minutes` is accepted only by this type, the Entra types, `twilio_monitor_events` and `signoz_audit`.
 - Changing the filters changes the running maximum, so records can be re-sent.
 - A record with no `id`, or a missing or invalid RFC 3339 `created`, fails the poll.
 - `next_page_url` is a path relative to the API host. The collector resolves it against the current page. Links to another host are refused. A walk ends on a page shorter than `limit`, because Stripe returns `next_page_url` even on the last page.
@@ -569,6 +571,42 @@ webapi:
 - Twilio keeps events for 30 days, or 13 months with the Administration, Security or Enterprise Editions. An `initial_lookback_hours` beyond that (1-4320 is accepted) brings no older events.
 - Records contain personal data, such as IP addresses. Route them only to outputs that are approved for that data.
 
+### SigNoz Audit Collector
+
+The `signoz_audit` collector polls SigNoz's own audit log (`POST https://<instance>.us.signoz.cloud/api/v5/query_range`, `source: audit`) and sends each row's `data` object, unchanged, to the routed outputs. It uses the same engine as `github_audit`.
+
+```yaml
+webapi:
+  - enabled: true
+    name: "signoz-audit"
+    subject: "SigNozAudit"
+    endpoint: "https://<instance>.us.signoz.cloud/api/v5/query_range"
+    method: "post"
+    auth_type: "apikey"
+    api_key_env: "SIGNOZ_API_KEY"
+    api_key_header: "SIGNOZ-API-KEY"
+    sleeptime: 300
+    timeout: 60
+    params:
+      limit: "1000"               # optional, 1-10000, default 1000
+    collector:
+      type: "signoz_audit"
+      initial_lookback_hours: 24  # 1-4296
+      settle_minutes: 10          # optional, 10-1440, default 30
+    outputs: ["siem-webhook"]
+```
+
+- Tested live against SigNoz Cloud on 2026-12-09: the full audit backlog was delivered oldest first, matching the API row for row, with offset paging and no repeats across polls or a restart. Only the `signoz-admin` role was tested; custom read-only roles and self-hosted SigNoz are untested.
+- Audit logs must be included in your SigNoz plan. Use a service-account key with the `signoz-admin` role, which is the only role that reads audit logs by default. The key carries full admin rights. Only `auth_type: apikey` is accepted, and `api_key_header` is required (SigNoz uses `SIGNOZ-API-KEY`).
+- The endpoint must be `https`, its path must be exactly `/api/v5/query_range`, and it must not name port 443. The host is not pinned, so licensed self-hosted SigNoz may work, but that is untested.
+- `method` must be `post`, and `body` must be empty because the collector builds the query.
+- `limit` is the only parameter accepted. It must be a whole number from 1 to 10000. The collector manages `start`, `end`, `offset`, `order`, `filter`, `source`, `signal` and `cursor`, so they cannot be set in `params`. Other parameters are refused at startup.
+- Each window runs from the checkpoint (inclusive) to now minus `settle_minutes` (exclusive), in Unix milliseconds. Rows are requested oldest first and paged by `offset`. SigNoz's `nextCursor` is not used, because it skips rows that share a millisecond. Rows at the checkpoint millisecond are re-read and not sent twice.
+- The measured ingestion delay is about 20 seconds, so `settle_minutes: 10` is suggested. SigNoz can occasionally delay longer, for example while its exporter retries.
+- SigNoz keeps audit logs for 180 days. For this type `initial_lookback_hours` is at most 4296, so the first window stays a day inside retention and no row expires while it is paged.
+- Rows are keyed by `data.id` and ordered by `data.timestamp` (Unix nanoseconds). A row with no usable `id` or `timestamp` fails the poll.
+- Records contain personal data, including email addresses, client IP addresses and user agents. Route them only to outputs that are approved for that data.
+
 ## Building
 
 To build the project:
@@ -611,13 +649,13 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ## Features
 
 - Multiple API monitoring, each source polled independently
-- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events` (the Entra types and `twilio_monitor_events` are not yet tested against a live tenant or account)
+- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events`, `signoz_audit` (the Entra types and `twilio_monitor_events` are not yet tested against a live tenant or account)
 - Per-output checkpoints saved atomically in `state_dir`
 - Named outputs: `webhook` and `syslog` (`tls`, `tcp` or `udp`), plus `apilogremote`
 - Per-source routing with `outputs`
 - Retries with exponential backoff within each output's `timeout` (`api_timeout` for `apilogremote`)
 - Authentication:
-  - API Key
+  - API Key (`Authorization: Bearer`, or raw in a custom header with `api_key_header`)
   - Basic Authentication
   - OAuth2 client credentials (`auth_type: oauth2`), with a client secret or an RSA certificate
 - Secrets from the environment: `api_key_env`, `api_password_env`, `oauth2.client_secret_env`, header `value_env`
@@ -634,7 +672,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ```
 .
 ├── api/                # API client implementations
-├── collector/          # Checkpointed audit log collectors (GitHub, Atlassian, Jira, Stripe, Entra, Twilio)
+├── collector/          # Checkpointed audit log collectors (GitHub, Atlassian, Jira, Stripe, Entra, Twilio, SigNoz)
 ├── config/             # Configuration loading and validation
 ├── heartbeat/          # Periodic heartbeat sender
 ├── internal/testcerts/ # Throwaway certificates for tests

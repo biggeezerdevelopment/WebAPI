@@ -32,6 +32,7 @@ ATLASSIAN_ORG_API_KEY
 JIRA_API_TOKEN
 ENTRA_CLIENT_SECRET
 TWILIO_API_SECRET
+SIGNOZ_API_KEY
 SIEM_WEBHOOK_AUTH
 ```
 
@@ -121,6 +122,7 @@ ATLASSIAN_ORG_API_KEY=ATCTT...
 JIRA_API_TOKEN=...
 ENTRA_CLIENT_SECRET=...
 TWILIO_API_SECRET=...
+SIGNOZ_API_KEY=...
 SIEM_WEBHOOK_AUTH=Bearer ...
 ```
 
@@ -282,6 +284,7 @@ state_dir: 'C:\ProgramData\WebAPI\state'
      "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
      "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
      "TWILIO_API_SECRET=$(Read-Secret 'TWILIO_API_SECRET')" `
+     "SIGNOZ_API_KEY=$(Read-Secret 'SIGNOZ_API_KEY')" `
      "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
    ```
 
@@ -331,6 +334,7 @@ nssm set webapi AppEnvironmentExtra `
   "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
   "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
   "TWILIO_API_SECRET=$(Read-Secret 'TWILIO_API_SECRET')" `
+  "SIGNOZ_API_KEY=$(Read-Secret 'SIGNOZ_API_KEY')" `
   "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
 nssm restart webapi
 ```
@@ -405,6 +409,7 @@ headers:
 | Jira audit records | API token for an account with the **Administer Jira** global permission |
 | Microsoft Entra audits and sign-ins | App registration with only the `AuditLog.Read.All` application permission, plus `Policy.Read.ConditionalAccess` if sign-in records must include Conditional Access results |
 | Twilio Monitor Events | Restricted API key with only `/twilio/monitor/events/list` (**Monitor → Events → List**) |
+| SigNoz audit log | Service-account API key with the `signoz-admin` role, the only role that reads audit logs by default. The key carries full admin rights, so store and rotate it accordingly |
 | Webhook output | A credential that can only write to the ingest endpoint |
 
 ### Manage the Key Lifecycle

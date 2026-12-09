@@ -34,6 +34,9 @@ const (
 	// CollectorTypeTwilioMonitorEvents polls a Twilio account's audit log
 	// through the Monitor Events API.
 	CollectorTypeTwilioMonitorEvents = "twilio_monitor_events"
+	// CollectorTypeSigNozAudit polls SigNoz's audit log through the v5 query
+	// API.
+	CollectorTypeSigNozAudit = "signoz_audit"
 
 	// AuthTypeAPIKey sends api_key as a bearer token.
 	AuthTypeAPIKey = "apikey"
@@ -58,6 +61,16 @@ const (
 // TwilioEventsPath is the only endpoint path twilio_monitor_events accepts.
 const TwilioEventsPath = "/v1/Events"
 
+// SigNozQueryPath is the only endpoint path signoz_audit accepts.
+const SigNozQueryPath = "/api/v5/query_range"
+
+// SigNozMaxLookbackHours keeps the first window a day inside SigNoz's 180-day
+// retention, so no row expires while offset paging walks the window.
+const SigNozMaxLookbackHours = 4296
+
+// SigNozMaxLimit is the largest params.limit SigNoz accepts (10001 is a 400).
+const SigNozMaxLimit = 10000
+
 // Collector selects source-specific polling for a webapi entry.
 type Collector struct {
 	Type string `yaml:"type"`
@@ -65,8 +78,8 @@ type Collector struct {
 	// rather than treated as omitted.
 	InitialLookbackHours *int `yaml:"initial_lookback_hours"`
 	// SettleMinutes holds back records created less than this many minutes
-	// ago. Only stripe_activity_logs, the Entra types and
-	// twilio_monitor_events accept it. A
+	// ago. Only stripe_activity_logs, the Entra types,
+	// twilio_monitor_events and signoz_audit accept it. A
 	// pointer, so an explicit 0 is rejected rather than treated as omitted.
 	SettleMinutes *int `yaml:"settle_minutes"`
 }
@@ -158,9 +171,11 @@ func resolveSecret(key, inline string, inlineSet bool, envName string, envSet bo
 // checked with CheckAuth before the shared endpoint check, and params after
 // it, which keeps the order in which errors are reported.
 type collectorRules struct {
-	authType string
-	params   func(w *WebAPI) error
-	settle   bool // settle_minutes is accepted
+	authType    string
+	params      func(w *WebAPI) error
+	settle      bool   // settle_minutes is accepted
+	method      string // required method; empty means GET
+	maxLookback int    // initial_lookback_hours cap; 0 means MaxInitialLookbackHours
 }
 
 // collectorValidators selects the per-type rules by collector.type.
@@ -172,6 +187,7 @@ var collectorValidators = map[string]collectorRules{
 	CollectorTypeEntraDirectoryAudit: {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/directoryAudits"), settle: true},
 	CollectorTypeEntraSignIn:         {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/signIns"), settle: true},
 	CollectorTypeTwilioMonitorEvents: {authType: AuthTypeBasic, params: validateTwilioMonitorEvents, settle: true},
+	CollectorTypeSigNozAudit:         {authType: AuthTypeAPIKey, params: validateSigNozAudit, settle: true, method: http.MethodPost, maxLookback: SigNozMaxLookbackHours},
 }
 
 // CheckAuth reports whether the entry is configured for authType with a
@@ -216,15 +232,24 @@ func (w *WebAPI) validateCollector(stateDir string) error {
 	if err := checkStateDir(stateDir); err != nil {
 		return err
 	}
-	if hours := c.LookbackHours(); hours < 1 || hours > MaxInitialLookbackHours {
-		return fmt.Errorf("collector.initial_lookback_hours must be between 1 and %d, got %d", MaxInitialLookbackHours, hours)
+	maxLookback := MaxInitialLookbackHours
+	if rules.maxLookback != 0 {
+		maxLookback = rules.maxLookback
+	}
+	if hours := c.LookbackHours(); hours < 1 || hours > maxLookback {
+		return fmt.Errorf("collector.initial_lookback_hours must be between 1 and %d, got %d", maxLookback, hours)
 	}
 	if c.SettleMinutes != nil && !rules.settle {
-		return fmt.Errorf("collector.settle_minutes is only supported by %s, %s, %s and %s",
-			CollectorTypeStripeActivityLogs, CollectorTypeEntraDirectoryAudit, CollectorTypeEntraSignIn, CollectorTypeTwilioMonitorEvents)
+		return fmt.Errorf("collector.settle_minutes is only supported by %s, %s, %s, %s and %s",
+			CollectorTypeStripeActivityLogs, CollectorTypeEntraDirectoryAudit, CollectorTypeEntraSignIn,
+			CollectorTypeTwilioMonitorEvents, CollectorTypeSigNozAudit)
 	}
-	if !strings.EqualFold(w.Method, http.MethodGet) {
-		return errors.New("collector requires method get")
+	method := rules.method
+	if method == "" {
+		method = http.MethodGet
+	}
+	if !strings.EqualFold(w.Method, method) {
+		return fmt.Errorf("collector requires method %s", strings.ToLower(method))
 	}
 	if !w.Body.IsEmpty() {
 		return errors.New("collector does not accept a body")
@@ -428,6 +453,45 @@ func validateTwilioMonitorEvents(w *WebAPI) error {
 		}
 		if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 1000 {
 			return errors.New("collector requires params.PageSize to be a whole number from 1 to 1000")
+		}
+	}
+	return nil
+}
+
+// signozManagedParams are fields of the query the collector builds.
+var signozManagedParams = map[string]bool{
+	"start": true, "end": true, "offset": true, "order": true,
+	"filter": true, "source": true, "signal": true, "cursor": true,
+}
+
+// validateSigNozAudit checks the endpoint, the key header, settle_minutes and
+// params. The host is not pinned, so licensed self-hosted SigNoz can be used.
+func validateSigNozAudit(w *WebAPI) error {
+	u, err := url.Parse(w.Endpoint)
+	if err != nil || u.Scheme != "https" {
+		return errors.New("collector requires an https endpoint")
+	}
+	if u.Path != SigNozQueryPath {
+		return fmt.Errorf("collector requires the endpoint path to be %s", SigNozQueryPath)
+	}
+	if u.Port() == "443" {
+		return errors.New("collector endpoint must not name port 443, the https default")
+	}
+	if w.APIKeyHeader == "" {
+		return errors.New("collector requires api_key_header (SigNoz uses SIGNOZ-API-KEY)")
+	}
+	if err := w.Collector.validateSettle(); err != nil {
+		return err
+	}
+	for key, value := range w.Params {
+		switch {
+		case signozManagedParams[key]:
+			return fmt.Errorf("collector manages the %q parameter", key)
+		case key != "limit":
+			return fmt.Errorf("unknown parameter %q for %s", key, CollectorTypeSigNozAudit)
+		}
+		if n, err := strconv.Atoi(value); err != nil || n < 1 || n > SigNozMaxLimit {
+			return errors.New("collector requires params.limit to be a whole number from 1 to 10000")
 		}
 	}
 	return nil

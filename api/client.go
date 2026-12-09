@@ -153,7 +153,11 @@ func (c *Client) authorize(ctx context.Context, req *http.Request) (string, erro
 	switch c.config.AuthType {
 	case config.AuthTypeAPIKey:
 		if c.apiKey != "" {
-			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+			if c.config.APIKeyHeader != "" {
+				req.Header.Set(c.config.APIKeyHeader, c.apiKey)
+			} else {
+				req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+			}
 		}
 	case config.AuthTypeBasic:
 		if c.config.APIUsername != "" && c.password != "" {
@@ -193,12 +197,30 @@ type Page struct {
 // Redirects are not followed, so the token cannot be forwarded to another
 // host. Returned errors never contain the URL.
 func (c *Client) FetchPage(ctx context.Context, pageURL string) (*Page, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	return c.doPage(ctx, http.MethodGet, pageURL, nil)
+}
+
+// PostPage POSTs a JSON body to an exact URL, with the same headers,
+// credentials, limits and redirect refusal as FetchPage.
+func (c *Client) PostPage(ctx context.Context, pageURL string, body []byte) (*Page, error) {
+	return c.doPage(ctx, http.MethodPost, pageURL, body)
+}
+
+// doPage sends one page request. Errors never include the URL.
+func (c *Client) doPage(ctx context.Context, method, pageURL string, body []byte) (*Page, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, pageURL, reader)
 	if err != nil {
 		return nil, errors.New("error creating page request")
 	}
 	for _, header := range c.config.Headers {
 		req.Header.Set(header.Key, header.Value)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	token, err := c.authorize(ctx, req)
 	if err != nil {
@@ -219,12 +241,12 @@ func (c *Client) FetchPage(ctx context.Context, pageURL string) (*Page, error) {
 	defer resp.Body.Close()
 	c.dropRefused(resp.StatusCode, token)
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
 	if err != nil {
 		return nil, errors.New("error reading page response")
 	}
-	if len(body) > maxPageBytes {
+	if len(respBody) > maxPageBytes {
 		return nil, fmt.Errorf("page response exceeds %d bytes", maxPageBytes)
 	}
-	return &Page{StatusCode: resp.StatusCode, Header: resp.Header, Body: body}, nil
+	return &Page{StatusCode: resp.StatusCode, Header: resp.Header, Body: respBody}, nil
 }
