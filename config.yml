@@ -244,7 +244,7 @@ apilogremote:
 # Only auth_type "apikey" with api_key_header, method "post", no body, and an
 # https endpoint with the exact path and no port 443 are accepted. start, end,
 # offset, order, filter, source, signal and cursor are managed by the
-# collector. Not yet tested end to end through the agent. Records hold
+# collector. Tested live against SigNoz Cloud. Records hold
 # personal data such as emails, client IPs and user agents.
 #    - enabled: true
 #      name: "signoz-audit"

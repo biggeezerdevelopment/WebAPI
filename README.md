@@ -596,7 +596,7 @@ webapi:
     outputs: ["siem-webhook"]
 ```
 
-- This type has not yet been tested end to end through the agent. A live test is pending. Try it on a test output first.
+- Tested live against SigNoz Cloud on 2026-12-09: the full audit backlog was delivered oldest first, matching the API row for row, with offset paging and no repeats across polls or a restart. Only the `signoz-admin` role was tested; custom read-only roles and self-hosted SigNoz are untested.
 - Audit logs must be included in your SigNoz plan. Use a service-account key with the `signoz-admin` role, which is the only role that reads audit logs by default. The key carries full admin rights. Only `auth_type: apikey` is accepted, and `api_key_header` is required (SigNoz uses `SIGNOZ-API-KEY`).
 - The endpoint must be `https`, its path must be exactly `/api/v5/query_range`, and it must not name port 443. The host is not pinned, so licensed self-hosted SigNoz may work, but that is untested.
 - `method` must be `post`, and `body` must be empty because the collector builds the query.
@@ -649,7 +649,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ## Features
 
 - Multiple API monitoring, each source polled independently
-- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events`, `signoz_audit` (the Entra types and `twilio_monitor_events` are not yet tested against a live tenant or account, and `signoz_audit` is not yet tested end to end through the agent)
+- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events`, `signoz_audit` (the Entra types and `twilio_monitor_events` are not yet tested against a live tenant or account)
 - Per-output checkpoints saved atomically in `state_dir`
 - Named outputs: `webhook` and `syslog` (`tls`, `tcp` or `udp`), plus `apilogremote`
 - Per-source routing with `outputs`
