@@ -101,7 +101,7 @@ type Options struct {
 // Collector polls one checkpointed audit-log source.
 type Collector struct {
 	opts      Options
-	src       Source
+	src       BodySource
 	status    StatusHook
 	statePath string
 	now       func() time.Time
@@ -127,15 +127,20 @@ func New(opts Options) (*Collector, error) {
 }
 
 func newCollector(opts Options, now func() time.Time) (*Collector, error) {
-	src, err := sourceFor(opts.Source)
+	src, err := bodySourceFor(opts.Source)
 	if err != nil {
 		return nil, err
 	}
-	return newCollectorWithSource(opts, src, now)
+	return newCollectorWithBodySource(opts, src, now)
 }
 
-// newCollectorWithSource builds a Collector around an already chosen adapter.
+// newCollectorWithSource builds a Collector around an already chosen GET adapter.
 func newCollectorWithSource(opts Options, src Source, now func() time.Time) (*Collector, error) {
+	return newCollectorWithBodySource(opts, getSource{src}, now)
+}
+
+// newCollectorWithBodySource builds a Collector around an already chosen adapter.
+func newCollectorWithBodySource(opts Options, src BodySource, now func() time.Time) (*Collector, error) {
 	path := statePath(opts.StateDir, opts.Source.Name)
 	current := now()
 	state, floorPages, err := loadState(path, opts.Source.Name, current)
@@ -477,16 +482,16 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 	if err != nil {
 		return nil, false, errors.New("invalid endpoint")
 	}
-	first, err := c.src.FirstPage(floor, c.now())
+	first, err := c.src.FirstRequest(floor, c.now())
 	if err != nil {
 		return nil, false, err
 	}
-	if !sameOrigin(first, endpoint) {
+	if !sameOrigin(first.url, endpoint) {
 		return nil, false, errors.New("refusing first page on a different origin")
 	}
 
 	var events []event
-	seen := map[string]bool{first.String(): true}
+	seen := map[string]bool{first.key(): true}
 	current := first
 	complete := false
 	passedFloor := false
@@ -509,12 +514,12 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 		c.setFloorPages(floor, carried, carry)
 	}()
 	for pages := 1; ; pages++ {
-		page, err := c.fetchPage(ctx, current.String())
+		page, err := c.fetchPage(ctx, current)
 		if err != nil {
 			return nil, false, err
 		}
 		spent = pages
-		parsed, next, err := c.src.ParsePage(current, page)
+		parsed, next, err := c.src.ParseResponse(current, page)
 		if err != nil {
 			return nil, false, err
 		}
@@ -536,7 +541,7 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 		}
 		// The request carries credentials, so it never leaves the endpoint's
 		// origin, whatever the adapter returned.
-		if !sameOrigin(next, endpoint) {
+		if !sameOrigin(next.url, endpoint) {
 			return nil, false, errors.New("refusing pagination link to a different origin")
 		}
 		if pagesPastFloor >= maxPagesPerWindow {
@@ -545,11 +550,11 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 		if !passedFloor && carried+pages >= maxPagesPastFloor {
 			return nil, false, fmt.Errorf("%w: %d pages did not pass the checkpoint, increase the page size (per_page, limit or $top)", errNoProgress, carried+pages)
 		}
-		if seen[next.String()] {
+		if seen[next.key()] {
 			return nil, false, errors.New("pagination loop detected")
 		}
-		seen[next.String()] = true
-		current = next
+		seen[next.key()] = true
+		current = *next
 	}
 
 	// A partial window is a safe prefix only if the server really sorted it.
@@ -577,10 +582,22 @@ func (c *Collector) fetchWindow(ctx context.Context, floor int64) (_ []event, _ 
 	return unique, complete, nil
 }
 
+// send issues one request: GET without a body, POST with one.
+func (c *Collector) send(ctx context.Context, req request) (*api.Page, error) {
+	if req.body == nil {
+		return c.opts.Fetcher.FetchPage(ctx, req.url.String())
+	}
+	poster, ok := c.opts.Fetcher.(BodyFetcher)
+	if !ok {
+		return nil, errors.New("fetcher cannot send a request body")
+	}
+	return poster.PostPage(ctx, req.url.String(), req.body)
+}
+
 // fetchPage retrieves one page, honoring rate limits.
-func (c *Collector) fetchPage(ctx context.Context, pageURL string) (*api.Page, error) {
+func (c *Collector) fetchPage(ctx context.Context, req request) (*api.Page, error) {
 	for attempt := 0; ; attempt++ {
-		page, err := c.opts.Fetcher.FetchPage(ctx, pageURL)
+		page, err := c.send(ctx, req)
 		if err != nil {
 			return nil, err
 		}
