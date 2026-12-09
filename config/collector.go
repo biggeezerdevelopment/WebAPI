@@ -31,6 +31,9 @@ const (
 	// CollectorTypeEntraSignIn polls Microsoft Entra sign-ins through
 	// Microsoft Graph v1.0.
 	CollectorTypeEntraSignIn = "entra_sign_in"
+	// CollectorTypeTwilioMonitorEvents polls a Twilio account's audit log
+	// through the Monitor Events API.
+	CollectorTypeTwilioMonitorEvents = "twilio_monitor_events"
 
 	// AuthTypeAPIKey sends api_key as a bearer token.
 	AuthTypeAPIKey = "apikey"
@@ -52,6 +55,9 @@ const (
 	MaxSettleMinutes = 1440
 )
 
+// TwilioEventsPath is the only endpoint path twilio_monitor_events accepts.
+const TwilioEventsPath = "/v1/Events"
+
 // Collector selects source-specific polling for a webapi entry.
 type Collector struct {
 	Type string `yaml:"type"`
@@ -59,7 +65,8 @@ type Collector struct {
 	// rather than treated as omitted.
 	InitialLookbackHours *int `yaml:"initial_lookback_hours"`
 	// SettleMinutes holds back records created less than this many minutes
-	// ago. Only stripe_activity_logs and the Entra types accept it. A
+	// ago. Only stripe_activity_logs, the Entra types and
+	// twilio_monitor_events accept it. A
 	// pointer, so an explicit 0 is rejected rather than treated as omitted.
 	SettleMinutes *int `yaml:"settle_minutes"`
 }
@@ -164,6 +171,7 @@ var collectorValidators = map[string]collectorRules{
 	CollectorTypeStripeActivityLogs:  {authType: AuthTypeAPIKey, params: validateStripeActivityLogs, settle: true},
 	CollectorTypeEntraDirectoryAudit: {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/directoryAudits"), settle: true},
 	CollectorTypeEntraSignIn:         {authType: AuthTypeOAuth2, params: validateEntra("/v1.0/auditLogs/signIns"), settle: true},
+	CollectorTypeTwilioMonitorEvents: {authType: AuthTypeBasic, params: validateTwilioMonitorEvents, settle: true},
 }
 
 // CheckAuth reports whether the entry is configured for authType with a
@@ -212,8 +220,8 @@ func (w *WebAPI) validateCollector(stateDir string) error {
 		return fmt.Errorf("collector.initial_lookback_hours must be between 1 and %d, got %d", MaxInitialLookbackHours, hours)
 	}
 	if c.SettleMinutes != nil && !rules.settle {
-		return fmt.Errorf("collector.settle_minutes is only supported by %s, %s and %s",
-			CollectorTypeStripeActivityLogs, CollectorTypeEntraDirectoryAudit, CollectorTypeEntraSignIn)
+		return fmt.Errorf("collector.settle_minutes is only supported by %s, %s, %s and %s",
+			CollectorTypeStripeActivityLogs, CollectorTypeEntraDirectoryAudit, CollectorTypeEntraSignIn, CollectorTypeTwilioMonitorEvents)
 	}
 	if !strings.EqualFold(w.Method, http.MethodGet) {
 		return errors.New("collector requires method get")
@@ -380,6 +388,49 @@ func validateEntra(path string) func(w *WebAPI) error {
 		}
 		return nil
 	}
+}
+
+// twilioManagedParams are set by the collector for each window and page.
+var twilioManagedParams = map[string]bool{"StartDate": true, "EndDate": true, "PageToken": true, "Page": true}
+
+// twilioFilterParams narrow the Monitor Events list. They are refused because
+// the collector collects every event.
+var twilioFilterParams = map[string]bool{"EventType": true, "ActorSid": true, "ResourceSid": true, "SourceIpAddress": true}
+
+// validateTwilioMonitorEvents checks the endpoint, settle_minutes and params.
+// The host is not pinned, so Twilio Regions keep working. PageSize is the only
+// parameter: the collector owns the window and paging, and filters would
+// silently drop audit events.
+func validateTwilioMonitorEvents(w *WebAPI) error {
+	u, err := url.Parse(w.Endpoint)
+	if err != nil || u.Scheme != "https" {
+		return errors.New("collector requires an https endpoint")
+	}
+	if u.Path != TwilioEventsPath {
+		return fmt.Errorf("collector requires the endpoint path to be %s", TwilioEventsPath)
+	}
+	// Next links leave the default port out, so paging would be refused as
+	// another origin.
+	if u.Port() == "443" {
+		return errors.New("collector endpoint must not name port 443, the https default")
+	}
+	if err := w.Collector.validateSettle(); err != nil {
+		return err
+	}
+	for key, value := range w.Params {
+		switch {
+		case twilioManagedParams[key]:
+			return fmt.Errorf("collector manages the %q parameter", key)
+		case twilioFilterParams[key]:
+			return fmt.Errorf("parameter %q is not supported: %s collects every event", key, CollectorTypeTwilioMonitorEvents)
+		case key != "PageSize":
+			return fmt.Errorf("unknown parameter %q for %s", key, CollectorTypeTwilioMonitorEvents)
+		}
+		if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 1000 {
+			return errors.New("collector requires params.PageSize to be a whole number from 1 to 1000")
+		}
+	}
+	return nil
 }
 
 // parseIndexedKey splits name[N] into name and N. N must be plain decimal

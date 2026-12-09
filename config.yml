@@ -211,6 +211,33 @@ apilogremote:
 #        settle_minutes: 30       # Optional, 10-1440, default 30
 #      outputs: ["siem-webhook"]
 
+# Twilio Monitor Events source, added under webapi. Use a restricted API key
+# with only /twilio/monitor/events/list (Console: Monitor > Events > List).
+# Basic auth uses the key SID and its secret read from the environment; only
+# auth_type "basic" is accepted. The endpoint must be https with the exact path
+# /v1/Events and no port 443. StartDate, EndDate, PageToken and Page are managed
+# by the collector. EventType, ActorSid, ResourceSid and SourceIpAddress are
+# refused because every event is collected. Twilio keeps 30 days, or 13 months
+# with Administration, Security or Enterprise Editions. Records hold personal
+# data such as IP addresses.
+#    - enabled: true
+#      name: "twilio-monitor-events"
+#      subject: "TwilioMonitorEvents"
+#      endpoint: "https://monitor.twilio.com/v1/Events"
+#      method: "get"
+#      auth_type: "basic"
+#      api_username: "SK..."                  # API key SID
+#      api_password_env: "TWILIO_API_SECRET"  # API key secret
+#      sleeptime: 300
+#      timeout: 30
+#      params:
+#        PageSize: "1000"         # Optional, 1-1000, default 1000
+#      collector:
+#        type: "twilio_monitor_events"
+#        initial_lookback_hours: 24  # 1-4320, but Twilio keeps 30 days (13 months with Editions)
+#        settle_minutes: 30       # Optional, 10-1440, default 30
+#      outputs: ["siem-webhook"]
+
 webapi:
     -
       enabled: False
