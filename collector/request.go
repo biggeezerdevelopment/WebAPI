@@ -60,6 +60,9 @@ func (g getSource) ParseResponse(cur request, page *api.Page) ([]event, *request
 
 // bodySourceFor picks the engine adapter for the entry's collector.type.
 func bodySourceFor(w *config.WebAPI) (BodySource, error) {
+	if w.Collector != nil && w.Collector.Type == config.CollectorTypeSigNozAudit {
+		return &signozSource{source: w}, nil
+	}
 	src, err := sourceFor(w)
 	if err != nil {
 		return nil, err
