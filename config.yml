@@ -238,6 +238,32 @@ apilogremote:
 #        settle_minutes: 30       # Optional, 10-1440, default 30
 #      outputs: ["siem-webhook"]
 
+# SigNoz audit log source (POST /api/v5/query_range, source audit), added under
+# webapi. Use a service-account key with the signoz-admin role (full admin
+# rights), read from the environment and sent raw in the SIGNOZ-API-KEY header.
+# Only auth_type "apikey" with api_key_header, method "post", no body, and an
+# https endpoint with the exact path and no port 443 are accepted. start, end,
+# offset, order, filter, source, signal and cursor are managed by the
+# collector. Not yet tested end to end through the agent. Records hold
+# personal data such as emails, client IPs and user agents.
+#    - enabled: true
+#      name: "signoz-audit"
+#      subject: "SigNozAudit"
+#      endpoint: "https://<instance>.us.signoz.cloud/api/v5/query_range"
+#      method: "post"
+#      auth_type: "apikey"
+#      api_key_env: "SIGNOZ_API_KEY"
+#      api_key_header: "SIGNOZ-API-KEY"
+#      sleeptime: 300
+#      timeout: 60
+#      params:
+#        limit: "1000"            # Optional, 1-10000, default 1000
+#      collector:
+#        type: "signoz_audit"
+#        initial_lookback_hours: 24  # 1-4296 (SigNoz keeps 180 days)
+#        settle_minutes: 10       # Measured ingestion delay ~20 s; default 30
+#      outputs: ["siem-webhook"]
+
 webapi:
     -
       enabled: False
