@@ -556,14 +556,15 @@ webapi:
     outputs: ["siem-webhook"]
 ```
 
+- This type has not been tested against a live account yet, and Twilio's ingestion delay is unmeasured, so the 30-minute `settle_minutes` default is unverified. Try it on a test output first.
 - Use a restricted API key that has only the `/twilio/monitor/events/list` permission (Console: **Monitor → Events → List**). Set the key SID as `api_username` and its secret in `api_password_env`. Only `auth_type: basic` is accepted.
-- The endpoint must be `https`, its path must be exactly `/v1/Events`, and it must not name port 443, which next links leave out. The host is not pinned, so Twilio Regions hosts work.
+- The endpoint must be `https`, its path must be exactly `/v1/Events`, and it must not name port 443, which next links leave out. The host is not pinned, but Twilio Regions hosts are untested.
 - `PageSize` is the only parameter accepted. It must be a whole number from 1 to 1000.
 - The collector manages `StartDate`, `EndDate`, `PageToken` and `Page`, so they cannot be set in `params`.
 - `EventType`, `ActorSid`, `ResourceSid` and `SourceIpAddress` are refused, because the collector collects every event. Other parameters are refused at startup.
 - Each window runs from the checkpoint to now minus `settle_minutes`, in whole UTC seconds. Both bounds are inclusive. Records reach the outputs at least `settle_minutes` after they happen.
 - Twilio returns events newest first. The engine sorts each complete window.
-- A window of more than 100 pages fails the poll with `raise PageSize, or on a first run lower initial_lookback_hours`.
+- A window of more than 100 pages fails the poll with `raise PageSize, or on a first run lower initial_lookback_hours`. Lowering `initial_lookback_hours` helps only before the first checkpoint is saved. After a long outage, stop the agent, delete the source's collector state file (`<state_dir>/collector-<hash>.json`) and set `initial_lookback_hours` to cover the part of the gap that fits. Events before the new lookback are not collected. More than 100,000 events in one window is unlikely for an audit log of Console and admin actions.
 - Events are keyed by `sid` and ordered by `event_date` (RFC 3339). An event with no `sid`, or a missing or invalid `event_date`, fails the poll.
 - Twilio keeps events for 30 days, or 13 months with the Administration, Security or Enterprise Editions. An `initial_lookback_hours` beyond that (1-4320 is accepted) brings no older events.
 - Records contain personal data, such as IP addresses. Route them only to outputs that are approved for that data.
@@ -610,7 +611,7 @@ The agent stops gracefully on SIGINT or SIGTERM (see Error Handling). To run it 
 ## Features
 
 - Multiple API monitoring, each source polled independently
-- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events` (the Entra types are not yet tested against a live tenant)
+- Audit log collectors: `github_audit`, `atlassian_org_audit`, `jira_audit`, `stripe_activity_logs`, `entra_directory_audit`, `entra_sign_in`, `twilio_monitor_events` (the Entra types and `twilio_monitor_events` are not yet tested against a live tenant or account)
 - Per-output checkpoints saved atomically in `state_dir`
 - Named outputs: `webhook` and `syslog` (`tls`, `tcp` or `udp`), plus `apilogremote`
 - Per-source routing with `outputs`

@@ -375,11 +375,15 @@ func TestTwilioRefusesOtherOrigin(t *testing.T) {
 	s.nextBase = other.srv.URL
 	out := &sidOutput{}
 	c := buildTwilio(t, s, t.TempDir(), out, nil)
+	start := c.state["o"].TimestampMS
 	if err := c.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "different origin") {
 		t.Fatalf("err = %v, want a different-origin refusal", err)
 	}
 	c.Wait()
 	wantSIDs(t, out)
+	if got := c.state["o"].TimestampMS; got != start {
+		t.Fatalf("checkpoint moved from %d to %d", start, got)
+	}
 	if n := other.count(); n != 0 {
 		t.Fatalf("other origin got %d requests", n)
 	}
