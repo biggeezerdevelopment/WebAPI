@@ -31,6 +31,7 @@ GITHUB_AUDIT_TOKEN
 ATLASSIAN_ORG_API_KEY
 JIRA_API_TOKEN
 ENTRA_CLIENT_SECRET
+TWILIO_API_SECRET
 SIEM_WEBHOOK_AUTH
 ```
 
@@ -119,6 +120,7 @@ GITHUB_AUDIT_TOKEN=ghp_...
 ATLASSIAN_ORG_API_KEY=ATCTT...
 JIRA_API_TOKEN=...
 ENTRA_CLIENT_SECRET=...
+TWILIO_API_SECRET=...
 SIEM_WEBHOOK_AUTH=Bearer ...
 ```
 
@@ -279,6 +281,7 @@ state_dir: 'C:\ProgramData\WebAPI\state'
      "ATLASSIAN_ORG_API_KEY=$(Read-Secret 'ATLASSIAN_ORG_API_KEY')" `
      "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
      "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
+     "TWILIO_API_SECRET=$(Read-Secret 'TWILIO_API_SECRET')" `
      "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
    ```
 
@@ -327,6 +330,7 @@ nssm set webapi AppEnvironmentExtra `
   "ATLASSIAN_ORG_API_KEY=$(Read-Secret 'ATLASSIAN_ORG_API_KEY')" `
   "JIRA_API_TOKEN=$(Read-Secret 'JIRA_API_TOKEN')" `
   "ENTRA_CLIENT_SECRET=$(Read-Secret 'ENTRA_CLIENT_SECRET')" `
+  "TWILIO_API_SECRET=$(Read-Secret 'TWILIO_API_SECRET')" `
   "SIEM_WEBHOOK_AUTH=$(Read-Secret 'SIEM_WEBHOOK_AUTH')"
 nssm restart webapi
 ```
@@ -400,6 +404,7 @@ headers:
 | Atlassian organization audit | Organization admin API key scoped to `read:events:admin` |
 | Jira audit records | API token for an account with the **Administer Jira** global permission |
 | Microsoft Entra audits and sign-ins | App registration with only the `AuditLog.Read.All` application permission, plus `Policy.Read.ConditionalAccess` if sign-in records must include Conditional Access results |
+| Twilio Monitor Events | Restricted API key with only `/twilio/monitor/events/list` (**Monitor → Events → List**) |
 | Webhook output | A credential that can only write to the ingest endpoint |
 
 ### Manage the Key Lifecycle
