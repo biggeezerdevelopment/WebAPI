@@ -140,8 +140,8 @@ func (s *signozSource) ParseResponse(cur request, page *api.Page) ([]event, *req
 	if nextOffset+spec.Limit <= signozMaxOffset {
 		spec.Offset = nextOffset
 	} else {
-		// If more than signozMaxOffset rows share one millisecond, this
-		// repeats the current body and the engine fails the poll with
+		// If every row read since start shares start's millisecond, this
+		// repeats an earlier body and the engine fails the poll with
 		// "pagination loop detected", which is visible and safe.
 		q.Start = events[len(events)-1].ts
 		spec.Offset = 0
