@@ -12,12 +12,13 @@ import (
 	"webapi/config"
 )
 
-const (
-	// signozDefaultLimit is the page size when params.limit is omitted.
-	signozDefaultLimit = 1000
-	// signozMaxLimit is the largest limit SigNoz accepts (10001 is a 400).
-	signozMaxLimit = 10000
-)
+// signozDefaultLimit is the page size when params.limit is omitted.
+const signozDefaultLimit = 1000
+
+// signozMaxOffset is the largest offset+limit we send. SigNoz may cap the
+// result window, so beyond it the window restarts at the last row's
+// millisecond. It is a var so tests can lower it.
+var signozMaxOffset = 10000
 
 // signozSource adapts SigNoz's audit log (POST /api/v5/query_range with
 // source audit). Each window is [floor, now - settle) in ms, start inclusive
@@ -94,7 +95,7 @@ func (s *signozSource) FirstRequest(floorMS int64, now time.Time) (request, erro
 	limit := signozDefaultLimit
 	if v, ok := s.source.Params["limit"]; ok {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > signozMaxLimit {
+		if err != nil || n < 1 || n > config.SigNozMaxLimit {
 			return request{}, errors.New("invalid params.limit")
 		}
 		limit = n
@@ -116,7 +117,10 @@ func (s *signozSource) FirstRequest(floorMS int64, now time.Time) (request, erro
 }
 
 // ParseResponse returns the page's rows. A full page asks for the next one at
-// offset + limit; a short or empty page ends the window.
+// offset + limit; a short or empty page ends the window. When the next page
+// would pass signozMaxOffset, the window restarts at the last row's
+// millisecond with offset 0; rows in that millisecond are read again and the
+// engine dedupes them by id.
 func (s *signozSource) ParseResponse(cur request, page *api.Page) ([]event, *request, error) {
 	events, err := parseSigNozPage(page.Body)
 	if err != nil {
@@ -130,7 +134,18 @@ func (s *signozSource) ParseResponse(cur request, page *api.Page) ([]event, *req
 	if spec.Limit < 1 || len(events) < spec.Limit {
 		return events, nil, nil
 	}
-	spec.Offset += spec.Limit
+	// A page with more than limit rows is treated as full; the overlap is
+	// absorbed by the engine's dedupe.
+	nextOffset := spec.Offset + spec.Limit
+	if nextOffset+spec.Limit <= signozMaxOffset {
+		spec.Offset = nextOffset
+	} else {
+		// If more than signozMaxOffset rows share one millisecond, this
+		// repeats the current body and the engine fails the poll with
+		// "pagination loop detected", which is visible and safe.
+		q.Start = events[len(events)-1].ts
+		spec.Offset = 0
+	}
 	body, err := json.Marshal(q)
 	if err != nil {
 		return nil, nil, errors.New("error building the signoz query")

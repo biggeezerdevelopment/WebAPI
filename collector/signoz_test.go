@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,6 +152,57 @@ func TestSigNozNextRequest(t *testing.T) {
 	}
 }
 
+// signozPage builds a response of n rows whose timestamps are lastMS-n+1 .. lastMS ms.
+func signozPage(n int, lastMS int64) []byte {
+	parts := make([]string, n)
+	for i := range parts {
+		ts := (lastMS - int64(n-1-i)) * 1_000_000
+		parts[i] = `{"data":{"id":"r` + itoa(int64(i)) + `","timestamp":` + itoa(ts) + `}}`
+	}
+	return []byte(`{"data":{"data":{"results":[{"rows":[` + strings.Join(parts, ",") + `]}]}}}`)
+}
+
+func TestSigNozRebasesBeforeOffsetCap(t *testing.T) {
+	src := &signozSource{source: &config.WebAPI{Endpoint: "https://signoz.example.test/api/v5/query_range", Params: map[string]string{"limit": "4000"}}}
+	first, err := src.FirstRequest(ms(-7_200_000), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, end := ms(-7_200_000), ms(-1_800_000)
+	_, next, err := src.ParseResponse(first, &api.Page{StatusCode: 200, Body: signozPage(4000, start+5000)})
+	if err != nil || next == nil {
+		t.Fatalf("page 1: next = %v, err = %v", next, err)
+	}
+	if want := signozBody(start, end, 4000, 4000); string(next.body) != want {
+		t.Fatalf("page 1 next = %s", next.body)
+	}
+	_, next2, err := src.ParseResponse(*next, &api.Page{StatusCode: 200, Body: signozPage(4000, start+9000)})
+	if err != nil || next2 == nil {
+		t.Fatalf("page 2: next = %v, err = %v", next2, err)
+	}
+	if want := signozBody(start+9000, end, 4000, 0); string(next2.body) != want {
+		t.Fatalf("page 2 next = %s, want %s", next2.body, want)
+	}
+}
+
+func TestSigNozRebaseMayRepeatBody(t *testing.T) {
+	// More than signozMaxOffset rows in one millisecond: the rebase repeats the
+	// request and the engine reports a pagination loop.
+	src := &signozSource{source: &config.WebAPI{Endpoint: "https://signoz.example.test/api/v5/query_range", Params: map[string]string{"limit": "5000"}}}
+	start, end := ms(-7_200_000), ms(-1_800_000)
+	cur := request{body: []byte(signozBody(start, end, 5000, 0))}
+	cur.url, _ = url.Parse(src.source.Endpoint)
+	// Page one is not a rebase (5000+5000 <= 10000); page two is.
+	_, next, err := src.ParseResponse(cur, &api.Page{StatusCode: 200, Body: signozPage(5000, start)})
+	if err != nil || next == nil {
+		t.Fatalf("next = %v, err = %v", next, err)
+	}
+	_, again, err := src.ParseResponse(*next, &api.Page{StatusCode: 200, Body: signozPage(5000, start)})
+	if err != nil || again == nil || string(again.body) != string(cur.body) {
+		t.Fatalf("rebase = %v, err = %v, want the first body again", again, err)
+	}
+}
+
 // signozRow is one served audit row. ns is Unix nanoseconds.
 type signozRow struct {
 	id string
@@ -166,6 +218,7 @@ type signozServer struct {
 	mu           sync.Mutex
 	rows         []signozRow
 	ignoreOffset bool
+	maxOffset    int // when > 0, a request with offset+limit past it gets null rows
 	requests     int
 	srv          *httptest.Server
 }
@@ -206,6 +259,9 @@ func (s *signozServer) serve(w http.ResponseWriter, r *http.Request) {
 	offset := spec.Offset
 	if s.ignoreOffset {
 		offset = 0
+	}
+	if s.maxOffset > 0 && offset+spec.Limit > s.maxOffset {
+		match = nil
 	}
 	offset = min(offset, len(match))
 	end := min(offset+spec.Limit, len(match))
@@ -342,7 +398,23 @@ func TestSigNozServerIgnoringOffsetFails(t *testing.T) {
 	}
 	c.Wait()
 	wantAtlassianIDs(t, out)
+	if n := s.count(); n != maxPagesPerWindow {
+		t.Fatalf("requests = %d, want %d", n, maxPagesPerWindow)
+	}
 	if got := c.state["o"].TimestampMS; got != start {
 		t.Fatalf("checkpoint moved from %d to %d", start, got)
 	}
+}
+
+func TestSigNozRebaseDeliversEverythingOnce(t *testing.T) {
+	old := signozMaxOffset
+	signozMaxOffset = 6
+	t.Cleanup(func() { signozMaxOffset = old })
+	rows, ids := signozRows(9)
+	s := newSigNozServer(t, rows...)
+	s.maxOffset = 6
+	out := &idOutput{}
+	c := buildSigNoz(t, s, t.TempDir(), "2", out, nil)
+	poll(t, c)
+	wantAtlassianIDs(t, out, ids...)
 }

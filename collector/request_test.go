@@ -171,7 +171,8 @@ func TestEngineBodyRefusesOtherOrigin(t *testing.T) {
 
 func TestEngineBodyNeedsBodyFetcher(t *testing.T) {
 	s := newPostServer(t)
-	c := buildBody(t, s.srv.URL+"/q", &fakeBodySource{endpoint: s.srv.URL + "/q"}, &idOutput{},
+	out := &idOutput{}
+	c := buildBody(t, s.srv.URL+"/q", &fakeBodySource{endpoint: s.srv.URL + "/q"}, out,
 		func(f PageFetcher) PageFetcher { return getOnlyFetcher{f} })
 	if err := c.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot send a request body") {
 		t.Fatalf("err = %v", err)
@@ -180,6 +181,7 @@ func TestEngineBodyNeedsBodyFetcher(t *testing.T) {
 	if n := s.count(); n != 0 {
 		t.Fatalf("server got %d requests", n)
 	}
+	wantAtlassianIDs(t, out)
 }
 
 func TestRequestKey(t *testing.T) {
