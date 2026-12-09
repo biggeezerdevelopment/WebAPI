@@ -101,6 +101,9 @@ type WebAPI struct {
 	Outputs []string `yaml:"outputs"`
 	// APIKeyEnv names an environment variable holding the API key.
 	APIKeyEnv string `yaml:"api_key_env"`
+	// APIKeyHeader, when set, sends the API key raw in this header instead
+	// of Authorization: Bearer. Only auth_type apikey accepts it.
+	APIKeyHeader string `yaml:"api_key_header"`
 	// APIPasswordEnv names an environment variable holding the basic-auth
 	// password, typically an API token.
 	APIPasswordEnv string `yaml:"api_password_env"`
@@ -251,6 +254,22 @@ func (w *WebAPI) validate() error {
 	}
 	if _, err := w.ResolveAPIKey(); err != nil {
 		return err
+	}
+	if w.APIKeyHeader != "" {
+		if w.AuthType != AuthTypeAPIKey {
+			return errors.New("api_key_header requires auth_type apikey")
+		}
+		if !isHeaderName(w.APIKeyHeader) {
+			return errors.New("api_key_header is not a valid header name")
+		}
+		if strings.EqualFold(w.APIKeyHeader, "Authorization") {
+			return errors.New("api_key_header must not be Authorization, the default")
+		}
+		for _, h := range w.Headers {
+			if strings.EqualFold(h.Key, w.APIKeyHeader) {
+				return errors.New("api_key_header must not also be set in headers")
+			}
+		}
 	}
 	password, err := w.ResolveAPIPassword()
 	if err != nil {

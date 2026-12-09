@@ -153,7 +153,11 @@ func (c *Client) authorize(ctx context.Context, req *http.Request) (string, erro
 	switch c.config.AuthType {
 	case config.AuthTypeAPIKey:
 		if c.apiKey != "" {
-			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+			if c.config.APIKeyHeader != "" {
+				req.Header.Set(c.config.APIKeyHeader, c.apiKey)
+			} else {
+				req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+			}
 		}
 	case config.AuthTypeBasic:
 		if c.config.APIUsername != "" && c.password != "" {
