@@ -1,12 +1,22 @@
 package collector
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"webapi/api"
 	"webapi/config"
+	"webapi/output"
 )
 
 func signozBody(start, end int64, limit, offset int) string {
@@ -138,5 +148,201 @@ func TestSigNozNextRequest(t *testing.T) {
 	}
 	if _, end, err := src.ParseResponse(*next, &api.Page{StatusCode: 200, Body: rows(1)}); err != nil || end != nil {
 		t.Fatalf("short page: next = %v, err = %v", end, err)
+	}
+}
+
+// signozRow is one served audit row. ns is Unix nanoseconds.
+type signozRow struct {
+	id string
+	ns int64
+}
+
+func signozAt(offsetMS int64) int64 { return ms(offsetMS) * 1_000_000 }
+
+// signozServer applies start (inclusive) and end (exclusive), sorts by
+// (ns, id) and pages by offset/limit like query_range. ignoreOffset serves
+// the first page every time.
+type signozServer struct {
+	mu           sync.Mutex
+	rows         []signozRow
+	ignoreOffset bool
+	requests     int
+	srv          *httptest.Server
+}
+
+func newSigNozServer(t *testing.T, rows ...signozRow) *signozServer {
+	t.Helper()
+	s := &signozServer{rows: rows}
+	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func (s *signozServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+	raw, _ := io.ReadAll(r.Body)
+	var q signozQuery
+	if r.Method != http.MethodPost || r.URL.Path != config.SigNozQueryPath ||
+		r.Header.Get("SIGNOZ-API-KEY") != "placeholder-not-a-real-key" ||
+		json.Unmarshal(raw, &q) != nil || len(q.CompositeQuery.Queries) != 1 || q.Start >= q.End {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	spec := q.CompositeQuery.Queries[0].Spec
+	var match []signozRow
+	for _, row := range s.rows {
+		if m := row.ns / 1_000_000; m >= q.Start && m < q.End {
+			match = append(match, row)
+		}
+	}
+	sort.Slice(match, func(i, j int) bool {
+		if match[i].ns != match[j].ns {
+			return match[i].ns < match[j].ns
+		}
+		return match[i].id < match[j].id
+	})
+	offset := spec.Offset
+	if s.ignoreOffset {
+		offset = 0
+	}
+	offset = min(offset, len(match))
+	end := min(offset+spec.Limit, len(match))
+	var rows any // null when empty, as SigNoz sends
+	if end > offset {
+		out := []map[string]any{}
+		for _, row := range match[offset:end] {
+			out = append(out, map[string]any{
+				"timestamp": time.Unix(0, row.ns).UTC().Format(time.RFC3339Nano),
+				"data":      map[string]any{"id": row.id, "timestamp": row.ns, "event_name": "signoz.audit.update"},
+			})
+		}
+		rows = out
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{
+		"type": "raw", "data": map[string]any{"results": []any{map[string]any{"queryName": "A", "rows": rows, "nextCursor": "ignored"}}},
+	}})
+}
+
+func (s *signozServer) set(fn func(*signozServer)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(s)
+}
+
+func (s *signozServer) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
+}
+
+func buildSigNoz(t *testing.T, s *signozServer, dir, limit string, out *idOutput, now func() time.Time) *Collector {
+	t.Helper()
+	hours := 2
+	source := &config.WebAPI{
+		Enabled: true, Name: "signoz", Endpoint: s.srv.URL + config.SigNozQueryPath, Method: "post",
+		AuthType: "apikey", APIKey: "placeholder-not-a-real-key", APIKeyHeader: "SIGNOZ-API-KEY",
+		SleepTime: 1, Timeout: 5,
+		Collector: &config.Collector{Type: config.CollectorTypeSigNozAudit, InitialLookbackHours: &hours},
+	}
+	if limit != "" {
+		source.Params = map[string]string{"limit": limit}
+	}
+	if now == nil {
+		now = func() time.Time { return testNow }
+	}
+	c, err := newCollector(Options{
+		Agent: config.JarvisAgent{ID: "id", Name: "agent"}, Source: source, StateDir: dir,
+		Fetcher: testClient(t, source), Outputs: []output.NamedOutput{{Name: "o", Output: out}},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	return c
+}
+
+// signozRows returns n rows one second apart starting an hour ago.
+func signozRows(n int) ([]signozRow, []string) {
+	rows, ids := make([]signozRow, n), make([]string, n)
+	for i := range rows {
+		ids[i] = fmt.Sprintf("r%03d", i)
+		rows[i] = signozRow{ids[i], signozAt(-3_600_000 + int64(i)*1000)}
+	}
+	return rows, ids
+}
+
+func TestSigNozPagesAndDoesNotRepeat(t *testing.T) {
+	rows, ids := signozRows(5)
+	s := newSigNozServer(t, rows...)
+	dir, out := t.TempDir(), &idOutput{}
+	c := buildSigNoz(t, s, dir, "2", out, nil)
+	poll(t, c)
+	wantAtlassianIDs(t, out, ids...)
+	if n := s.count(); n != 3 {
+		t.Fatalf("requests = %d, want 3", n)
+	}
+	poll(t, c)
+	poll(t, buildSigNoz(t, s, dir, "2", out, nil)) // a restart
+	wantAtlassianIDs(t, out, ids...)
+}
+
+func TestSigNozSameMillisecondAsCheckpoint(t *testing.T) {
+	at := signozAt(-3_600_000)
+	s := newSigNozServer(t, signozRow{"a", at + 100})
+	dir, out := t.TempDir(), &idOutput{}
+	c := buildSigNoz(t, s, dir, "", out, nil)
+	poll(t, c)
+	wantAtlassianIDs(t, out, "a")
+	s.set(func(s *signozServer) {
+		s.rows = []signozRow{{"a", at + 100}, {"b", at + 900}, {"c", at + 1_000_000}}
+	})
+	poll(t, c)
+	wantAtlassianIDs(t, out, "a", "b", "c")
+	poll(t, buildSigNoz(t, s, dir, "", out, nil))
+	wantAtlassianIDs(t, out, "a", "b", "c")
+}
+
+func TestSigNozSettleCutoff(t *testing.T) {
+	clock := testNow
+	s := newSigNozServer(t,
+		signozRow{"old", signozAt(-3_600_000)},
+		signozRow{"before", signozAt(-1_800_001)},
+		signozRow{"at", signozAt(-1_800_000)})
+	out := &idOutput{}
+	c := buildSigNoz(t, s, t.TempDir(), "", out, func() time.Time { return clock })
+	poll(t, c)
+	wantAtlassianIDs(t, out, "old", "before")
+	clock = clock.Add(time.Millisecond)
+	poll(t, c)
+	wantAtlassianIDs(t, out, "old", "before", "at")
+}
+
+func TestSigNozTruncatedWindowContinues(t *testing.T) {
+	rows, ids := signozRows(150)
+	s := newSigNozServer(t, rows...)
+	out := &idOutput{}
+	c := buildSigNoz(t, s, t.TempDir(), "1", out, nil)
+	poll(t, c)
+	wantAtlassianIDs(t, out, ids[:maxPagesPerWindow]...)
+	poll(t, c)
+	wantAtlassianIDs(t, out, ids...)
+}
+
+func TestSigNozServerIgnoringOffsetFails(t *testing.T) {
+	rows, _ := signozRows(5)
+	s := newSigNozServer(t, rows...)
+	s.ignoreOffset = true
+	out := &idOutput{}
+	c := buildSigNoz(t, s, t.TempDir(), "2", out, nil)
+	start := c.state["o"].TimestampMS
+	if err := c.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "out of order") {
+		t.Fatalf("err = %v, want out of order", err)
+	}
+	c.Wait()
+	wantAtlassianIDs(t, out)
+	if got := c.state["o"].TimestampMS; got != start {
+		t.Fatalf("checkpoint moved from %d to %d", start, got)
 	}
 }
