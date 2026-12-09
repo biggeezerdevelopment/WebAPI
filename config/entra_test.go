@@ -80,7 +80,7 @@ func TestEntraCollectorValidation(t *testing.T) {
 		"atlassian with oauth2":    {entraCase{CollectorTypeAtlassianOrgAudit, entraAuditURL, "", "", ""}, "auth_type apikey"},
 		"jira with oauth2":         {entraCase{CollectorTypeJiraAudit, entraAuditURL, "", "", ""}, "auth_type basic"},
 		"stripe with oauth2":       {entraCase{CollectorTypeStripeActivityLogs, entraAuditURL, "", "", ""}, "auth_type apikey"},
-		"github with settle":       {entraCase{CollectorTypeGitHubAudit, entraAuditURL, apiKey, "", "      settle_minutes: 30"}, "only supported by stripe_activity_logs, entra_directory_audit and entra_sign_in"},
+		"github with settle":       {entraCase{CollectorTypeGitHubAudit, entraAuditURL, apiKey, "", "      settle_minutes: 30"}, "only supported by stripe_activity_logs, entra_directory_audit, entra_sign_in and twilio_monitor_events"},
 		"atlassian with settle":    {entraCase{CollectorTypeAtlassianOrgAudit, entraAuditURL, apiKey, "", "      settle_minutes: 30"}, "only supported by"},
 		"jira with settle":         {entraCase{CollectorTypeJiraAudit, entraAuditURL, apiKey, "", "      settle_minutes: 30"}, "only supported by"},
 	}
